@@ -160,6 +160,52 @@ impl Backend {
             self.indexer.as_ref(),
         ))
     }
+
+    // ── textDocument/diagnostic (pull) ───────────────────────────────────────
+    //
+    // Pull-based clients (oh-my-pi's "LSP diagnostics") ask for diagnostics
+    // on demand instead of waiting for pushed `publishDiagnostics`. This
+    // serves the exact same [`crate::features::diagnostics::full_diagnostics`]
+    // set the push path publishes, so pull can never report a clean bill the
+    // push path would contradict. CPU-bound work runs in `spawn_blocking`;
+    // a join failure degrades to an empty report rather than an RPC error.
+    //
+    // Cold-start race: a pull client may spawn the server on this very
+    // request, so the workspace scan is typically still in flight and the
+    // index is partial. Push compensates by republishing when the scan
+    // completes; pull has no second chance, so wait for that same scan
+    // completion before answering rather than returning a syntax-only
+    // clean bill. There is deliberately no client-tuned deadline: the
+    // wait ends when the scan ends (the condition push republishes on),
+    // and a client that cannot wait disconnects, dropping this future.
+    pub(super) async fn diagnostic_impl(
+        &self,
+        params: DocumentDiagnosticParams,
+    ) -> Result<DocumentDiagnosticReportResult> {
+        while self
+            .indexer
+            .indexing_in_progress
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let uri = params.text_document.uri;
+        let indexer = std::sync::Arc::clone(&self.indexer);
+        let items = tokio::task::spawn_blocking(move || {
+            crate::features::diagnostics::full_diagnostics(&indexer, &uri)
+        })
+        .await
+        .unwrap_or_default();
+        Ok(DocumentDiagnosticReportResult::Report(
+            DocumentDiagnosticReport::Full(RelatedFullDocumentDiagnosticReport {
+                related_documents: None,
+                full_document_diagnostic_report: FullDocumentDiagnosticReport {
+                    result_id: None,
+                    items,
+                },
+            }),
+        ))
+    }
 }
 
 #[cfg(test)]

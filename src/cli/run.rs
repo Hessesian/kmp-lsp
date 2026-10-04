@@ -724,10 +724,9 @@ fn diagnostic_enabled(only: Option<&[String]>, name: &str) -> bool {
 }
 
 async fn run_diagnose(root: &Path, file: &Path, _verbose: bool, only: Option<&[String]>) {
-    use crate::features::call_arg_diagnostics::call_arg_diagnostics;
-    use crate::features::fill_when::when_diagnostics;
-    use crate::features::missing_import_diagnostics::missing_import_diagnostics;
-    use crate::features::nullable_call_diagnostics::nullable_dot_call_diagnostics;
+    use crate::features::code_actions::missing_package_diagnostic;
+    use crate::features::diagnostics::{semantic_diagnostics_filtered, SemanticDiagnosticsOptions};
+    use crate::features::unused_import_diagnostics::unused_import_diagnostics;
     use tower_lsp::lsp_types::Url;
 
     let syntax_enabled = diagnostic_enabled(only, "syntax");
@@ -735,8 +734,11 @@ async fn run_diagnose(root: &Path, file: &Path, _verbose: bool, only: Option<&[S
     let nullable_enabled = diagnostic_enabled(only, "nullable");
     let when_enabled = diagnostic_enabled(only, "when");
     let missing_import_enabled = diagnostic_enabled(only, "missing-import");
+    let unused_import_enabled = diagnostic_enabled(only, "unused-import");
+    let missing_package_enabled = diagnostic_enabled(only, "missing-package");
     // Building the index + JAR scan is the expensive part of this command —
-    // skip it entirely for a `--only syntax` request, same as `check`.
+    // skip it entirely for requests that need no index (`--only syntax`,
+    // `--only unused-import`, `--only missing-package`), same as `check`.
     let needs_index =
         call_arg_enabled || nullable_enabled || when_enabled || missing_import_enabled;
 
@@ -810,17 +812,39 @@ async fn run_diagnose(root: &Path, file: &Path, _verbose: bool, only: Option<&[S
             std::process::exit(1);
         });
 
-        if call_arg_enabled {
-            diagnostics.extend(call_arg_diagnostics(&index, &uri, &doc));
+        let semantic_options = SemanticDiagnosticsOptions {
+            call_arg: call_arg_enabled,
+            nullable: nullable_enabled,
+            when: when_enabled,
+            missing_import: missing_import_enabled,
+            unused_import: unused_import_enabled,
+        };
+        diagnostics.extend(semantic_diagnostics_filtered(
+            &index,
+            &uri,
+            &doc,
+            &semantic_options,
+        ));
+    } else if unused_import_enabled {
+        // No index needed: `unused-import` is a pure CST walk over this
+        // file alone, so it runs without building the workspace index.
+        // (The other semantic diagnostics need the index — `needs_index`
+        // above already routed those requests through the indexed path.)
+        if let Some(lang) = crate::indexer::live_tree::lang_for_path(&path_str) {
+            if let Some(doc) = crate::indexer::live_tree::parse_live(&source, lang) {
+                diagnostics.extend(unused_import_diagnostics(&doc));
+            }
         }
-        if nullable_enabled {
-            diagnostics.extend(nullable_dot_call_diagnostics(&index, &uri, &doc));
-        }
-        if when_enabled {
-            diagnostics.extend(when_diagnostics(&index, &uri));
-        }
-        if missing_import_enabled {
-            diagnostics.extend(missing_import_diagnostics(&index, &uri, &doc));
+    }
+
+    if missing_package_enabled {
+        let uri = Url::from_file_path(&abs_path).unwrap_or_else(|_| {
+            eprintln!("error: cannot convert path to URI: {}", abs_path.display());
+            std::process::exit(1);
+        });
+        let text_lines: Vec<String> = source.lines().map(str::to_owned).collect();
+        if let Some(package_diagnostic) = missing_package_diagnostic(&text_lines, &uri) {
+            diagnostics.push(package_diagnostic);
         }
     }
 
