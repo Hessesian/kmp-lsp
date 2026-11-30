@@ -12,9 +12,11 @@ use crate::types::{CallerContext, ImportEntry, SourceSet, SymbolEntry, Visibilit
 use crate::StrExt;
 
 use super::container::range_encloses;
+use super::imports::is_default_import_package;
 use super::infer::{infer_receiver_type, infer_receiver_type_at, ReceiverKind, ReceiverType};
 use super::infer_lines::infer_callable_param_return_type;
 use super::package::jar_symbol_package;
+use super::package_scope::find_symbol_in_package;
 use super::{
     already_imported, ensure_file_data, fqns_for_name, resolve_symbol_no_rg, walk_hierarchy,
     Resolver, MAX_SYNC_JAR_PROMOTIONS_PER_HIERARCHY_WALK,
@@ -1418,11 +1420,13 @@ struct CurrentFileCompletionContext {
     package_name: String,
     lines: Arc<Vec<String>>,
     needs_semicolons: bool,
+    language: crate::Language,
 }
 
 impl CurrentFileCompletionContext {
     fn from_indexer(indexer: &Indexer, from_uri: &Url) -> Self {
-        let needs_semicolons = crate::Language::from_path(from_uri.as_str()).needs_semicolons();
+        let language = crate::Language::from_path(from_uri.as_str());
+        let needs_semicolons = language.needs_semicolons();
         let live_lines = indexer
             .live_lines
             .get(from_uri.as_str())
@@ -1450,7 +1454,34 @@ impl CurrentFileCompletionContext {
             package_name,
             lines,
             needs_semicolons,
+            language,
         }
+    }
+
+    /// Whether `fully_qualified_name` is what its bare name means in this file
+    /// through Kotlin's default imports alone. Default imports rank below
+    /// explicit and star imports, so either one bringing in the same bare
+    /// name shadows the default-imported class.
+    fn is_bound_by_default_import(&self, indexer: &Indexer, fully_qualified_name: &str) -> bool {
+        let Some((qualifier, bare_name)) = fully_qualified_name.rsplit_once('.') else {
+            return false;
+        };
+        let applies =
+            self.language == crate::Language::Kotlin && is_default_import_package(qualifier);
+        if !applies {
+            return false;
+        }
+        let shadowed_by_explicit_import = self.imports.iter().any(|import_entry| {
+            !import_entry.is_star
+                && import_entry.local_name == bare_name
+                && import_entry.full_path != fully_qualified_name
+        });
+        let shadowed_by_star_import = self.imports.iter().any(|import_entry| {
+            import_entry.is_star
+                && !is_default_import_package(&import_entry.full_path)
+                && find_symbol_in_package(indexer, bare_name, &import_entry.full_path).is_some()
+        });
+        !shadowed_by_explicit_import && !shadowed_by_star_import
     }
 
     fn needs_import(&self, fully_qualified_name: &str) -> bool {
@@ -1822,7 +1853,10 @@ impl<'a> BareCompletionWalk<'a> {
             .rsplit_once('.')
             .map(|(qualifier, _)| qualifier)
             .unwrap_or_default();
-        let needs_import = current_context.needs_import(fully_qualified_name);
+        let bound_by_default_import =
+            current_context.is_bound_by_default_import(self.indexer, fully_qualified_name);
+        let needs_import =
+            !bound_by_default_import && current_context.needs_import(fully_qualified_name);
         let additional_text_edits = needs_import.then(|| {
             vec![crate::resolver::make_import_edit(
                 fully_qualified_name,
@@ -1878,12 +1912,18 @@ impl<'a> BareCompletionWalk<'a> {
                 description: Some(qualifier.to_string()),
             });
 
+        let sort_tier = if bound_by_default_import { 1 } else { 2 };
         self.completer.items.push(CompletionItem {
             label: bare_name.to_string(),
             kind: Some(CompletionItemKind::CLASS),
             label_details,
             filter_text: Some(bare_name.to_string()),
-            sort_text: Some(format!("2{}:{}", score, bare_name.to_lowercase())),
+            sort_text: Some(format!(
+                "{}{}:{}",
+                sort_tier,
+                score,
+                bare_name.to_lowercase()
+            )),
             detail,
             additional_text_edits,
             data: item_data,
