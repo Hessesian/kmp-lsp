@@ -1768,37 +1768,21 @@ fn extension_self_shadow_does_not_produce_a_false_diagnostic() {
     );
 }
 
-/// Register a compiled-JAR (sidecar) class symbol the way the sidecar emits it:
-/// the class itself, with no parameter list — its constructors are not indexed.
-fn insert_compiled_jar_class(idx: &Indexer, jar_uri: &str, class_name: &str) {
-    let jar_uri = Url::parse(jar_uri).unwrap();
-    let class_symbol = crate::types::SymbolEntry {
-        name: class_name.to_owned(),
-        kind: tower_lsp::lsp_types::SymbolKind::CLASS,
-        visibility: crate::types::Visibility::Public,
-        range: Default::default(),
-        selection_range: Default::default(),
-        detail: format!("class {class_name}"),
-        params: String::new(),
-        param_counts: (0, 0),
-        cold: crate::types::pack_cold_fields(vec![], String::new(), String::new(), String::new()),
-        container: None,
-        trailing_lambda: false,
-        deprecated: false,
-    };
-    let jar_file_data = std::sync::Arc::new(crate::types::FileData {
-        symbols: vec![class_symbol],
-        source_set: crate::types::SourceSet::Library,
-        ..Default::default()
-    });
-    idx.jar_files.insert(jar_uri.to_string(), jar_file_data);
-    idx.jar_definitions
-        .entry(class_name.to_owned())
-        .or_default()
-        .push(tower_lsp::lsp_types::Location {
-            uri: jar_uri,
-            range: Default::default(),
-        });
+/// A compiled-JAR class as the sidecar emits it: `kind: "class"` with its package and
+/// no parameter list — its constructors are not indexed.
+fn jar_class_symbol(name: &str, pkg: &str) -> crate::sidecar::SidecarSymbol {
+    crate::sidecar::SidecarSymbol {
+        kind: "class".to_owned(),
+        pkg: pkg.to_owned(),
+        top_level: true,
+        ..jar_symbol(name, &format!("class {name}"), "")
+    }
+}
+
+/// Index `symbols` through the real sidecar path (`populate_from_symbols`): one URI per
+/// JAR, `jar_symbol_packages` populated.
+fn populate_jar(idx: &Indexer, jar_path: &str, symbols: &[crate::sidecar::SidecarSymbol]) {
+    crate::indexer::jar::populate_from_symbols(idx, jar_path.as_ref(), symbols);
 }
 
 #[test]
@@ -1817,7 +1801,11 @@ fn compiled_jar_class_constructor_call_no_false_positive() {
         "}\n",
     );
     let (uri, idx, src) = setup(&[("/a.kt", usage_src)]);
-    insert_compiled_jar_class(&idx, "jar:file:///rt.jar!/java/io/File.class", "File");
+    populate_jar(
+        &idx,
+        "/home/test/.gradle/rt.jar",
+        &[jar_class_symbol("File", "java.io")],
+    );
 
     let diagnostics = run_diagnostics(&idx, &uri, &src);
     assert!(
@@ -1840,12 +1828,50 @@ fn compiled_jar_class_does_not_shadow_composable() {
         "}\n",
     );
     let (uri, idx, src) = setup(&[("/a.kt", usage_src)]);
-    insert_compiled_jar_class(&idx, "jar:file:///jdom2.jar!/org/jdom2/Text.class", "Text");
+    populate_jar(
+        &idx,
+        "/home/test/.gradle/jdom2.jar",
+        &[jar_class_symbol("Text", "org.jdom2")],
+    );
 
     let diagnostics = run_diagnostics(&idx, &uri, &src);
     assert!(
         diagnostics.is_empty(),
         "an unrelated compiled-JAR class must not produce an arity warning; got: {diagnostics:?}"
+    );
+}
+
+#[test]
+fn compiled_jar_class_beside_same_package_function_not_flagged() {
+    // Why the envelope is widened instead of dropping compiled-JAR classes as candidates:
+    // with a same-package `fun File(path: String)` and `import java.io.File`, dropping the
+    // class would leave only the 1-parameter function and flag the valid `File("a", "b")`.
+    let (uri, idx, src) = setup(&[
+        (
+            "/util.kt",
+            "package app\nfun File(path: String): String = path\n",
+        ),
+        (
+            "/a.kt",
+            concat!(
+                "package app\n",
+                "import java.io.File\n",
+                "fun test() {\n",
+                "    val file = File(\"a\", \"b\")\n",
+                "}\n",
+            ),
+        ),
+    ]);
+    populate_jar(
+        &idx,
+        "/home/test/.gradle/rt.jar",
+        &[jar_class_symbol("File", "java.io")],
+    );
+
+    let diagnostics = run_diagnostics(&idx, &uri, &src);
+    assert!(
+        diagnostics.is_empty(),
+        "File(\"a\", \"b\") resolves to the imported java.io.File constructor; got: {diagnostics:?}"
     );
 }
 
