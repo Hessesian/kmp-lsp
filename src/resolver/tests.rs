@@ -4507,6 +4507,48 @@ fn annotation_empty_prefix_returns_cross_package_annotations() {
 }
 
 #[test]
+fn annotation_completion_prefers_default_imported_jar_class() {
+    // `@Supp` offered four `Suppress` classes alphabetically, with a redundant
+    // `import kotlin.Suppress` on the one that is already default-imported.
+    let indexer = Indexer::new();
+    let current_uri = uri("/app/src/Screen.kt");
+    indexer.index_content(&current_uri, "package com.example\nclass Screen");
+    let jar_identifier = indexer.jar_table.intern("/nonexistent/fixture.jar");
+    indexer
+        .jar_bare_names
+        .entry("Suppress".to_owned())
+        .or_default()
+        .push(jar_identifier);
+    for qualified_name in ["androidx.test.filters.Suppress", "kotlin.Suppress"] {
+        indexer
+            .jar_qualified
+            .insert(qualified_name.to_owned(), jar_identifier);
+    }
+    indexer.rebuild_bare_name_cache();
+
+    let (items, _) =
+        complete_symbol_with_context(&indexer, "Supp", None, &current_uri, false, true, None);
+    let by_qualified_name = |qualified_name: &str| {
+        items
+            .iter()
+            .find(|item| {
+                item.data
+                    .as_ref()
+                    .is_some_and(|data| data["f"] == qualified_name)
+            })
+            .unwrap_or_else(|| panic!("{qualified_name} missing from {items:?}"))
+    };
+    let default_imported = by_qualified_name("kotlin.Suppress");
+    let foreign = by_qualified_name("androidx.test.filters.Suppress");
+    assert!(
+        default_imported.additional_text_edits.is_none(),
+        "kotlin.* is default-imported; no import edit"
+    );
+    assert!(foreign.additional_text_edits.is_some());
+    assert!(default_imported.sort_text < foreign.sort_text);
+}
+
+#[test]
 fn annotation_context_hides_stdlib_functions() {
     // Bug: collect_stdlib() does not check annotation_only, so stdlib functions
     // (println, listOf, TODO, live templates like `fun`) appear in annotation context.

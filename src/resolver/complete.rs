@@ -12,6 +12,7 @@ use crate::types::{CallerContext, ImportEntry, SourceSet, SymbolEntry, Visibilit
 use crate::StrExt;
 
 use super::container::range_encloses;
+use super::imports::is_default_import_package;
 use super::infer::{infer_receiver_type, infer_receiver_type_at, ReceiverKind, ReceiverType};
 use super::infer_lines::infer_callable_param_return_type;
 use super::package::jar_symbol_package;
@@ -1459,7 +1460,8 @@ impl CurrentFileCompletionContext {
             .map(|(qualifier, _)| qualifier)
             .unwrap_or_default();
 
-        !already_imported(fully_qualified_name, &self.imports)
+        !is_default_import_package(qualifier)
+            && !already_imported(fully_qualified_name, &self.imports)
             && !self
                 .imports
                 .iter()
@@ -1878,12 +1880,22 @@ impl<'a> BareCompletionWalk<'a> {
                 description: Some(qualifier.to_string()),
             });
 
+        let sort_tier = if is_default_import_package(qualifier) {
+            1
+        } else {
+            2
+        };
         self.completer.items.push(CompletionItem {
             label: bare_name.to_string(),
             kind: Some(CompletionItemKind::CLASS),
             label_details,
             filter_text: Some(bare_name.to_string()),
-            sort_text: Some(format!("2{}:{}", score, bare_name.to_lowercase())),
+            sort_text: Some(format!(
+                "{}{}:{}",
+                sort_tier,
+                score,
+                bare_name.to_lowercase()
+            )),
             detail,
             additional_text_edits,
             data: item_data,
