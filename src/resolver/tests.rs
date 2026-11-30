@@ -4506,13 +4506,20 @@ fn annotation_empty_prefix_returns_cross_package_annotations() {
     );
 }
 
-#[test]
-fn annotation_completion_prefers_default_imported_jar_class() {
-    // `@Supp` offered four `Suppress` classes alphabetically, with a redundant
-    // `import kotlin.Suppress` on the one that is already default-imported.
+/// Completes `Supp` in `current_path` with two JAR `Suppress` classes on offer:
+/// `kotlin.Suppress` (default-imported in Kotlin) and
+/// `androidx.test.filters.Suppress`. `workspace_files` are indexed first.
+fn complete_suppress(
+    current_path: &str,
+    current_content: &str,
+    workspace_files: &[(&str, &str)],
+) -> Vec<CompletionItem> {
     let indexer = Indexer::new();
-    let current_uri = uri("/app/src/Screen.kt");
-    indexer.index_content(&current_uri, "package com.example\nclass Screen");
+    for (path, content) in workspace_files {
+        indexer.index_content(&uri(path), content);
+    }
+    let current_uri = uri(current_path);
+    indexer.index_content(&current_uri, current_content);
     let jar_identifier = indexer.jar_table.intern("/nonexistent/fixture.jar");
     indexer
         .jar_bare_names
@@ -4525,27 +4532,76 @@ fn annotation_completion_prefers_default_imported_jar_class() {
             .insert(qualified_name.to_owned(), jar_identifier);
     }
     indexer.rebuild_bare_name_cache();
-
     let (items, _) =
         complete_symbol_with_context(&indexer, "Supp", None, &current_uri, false, true, None);
-    let by_qualified_name = |qualified_name: &str| {
-        items
-            .iter()
-            .find(|item| {
-                item.data
-                    .as_ref()
-                    .is_some_and(|data| data["f"] == qualified_name)
-            })
-            .unwrap_or_else(|| panic!("{qualified_name} missing from {items:?}"))
-    };
-    let default_imported = by_qualified_name("kotlin.Suppress");
-    let foreign = by_qualified_name("androidx.test.filters.Suppress");
+    items
+}
+
+fn completion_for<'a>(items: &'a [CompletionItem], qualified_name: &str) -> &'a CompletionItem {
+    items
+        .iter()
+        .find(|item| {
+            item.data
+                .as_ref()
+                .is_some_and(|data| data["f"] == qualified_name)
+        })
+        .unwrap_or_else(|| panic!("{qualified_name} missing from {items:?}"))
+}
+
+#[test]
+fn annotation_completion_prefers_default_imported_jar_class() {
+    // `@Supp` offered four `Suppress` classes alphabetically, with a redundant
+    // `import kotlin.Suppress` on the one that is already default-imported.
+    let items = complete_suppress(
+        "/app/src/Screen.kt",
+        "package com.example\nclass Screen",
+        &[],
+    );
+    let default_imported = completion_for(&items, "kotlin.Suppress");
+    let foreign = completion_for(&items, "androidx.test.filters.Suppress");
     assert!(
         default_imported.additional_text_edits.is_none(),
         "kotlin.* is default-imported; no import edit"
     );
     assert!(foreign.additional_text_edits.is_some());
     assert!(default_imported.sort_text < foreign.sort_text);
+}
+
+#[test]
+fn java_completion_imports_kotlin_package_class() {
+    // Kotlin's default imports do not exist in Java: `kotlin.Suppress` needs
+    // `import kotlin.Suppress;` there.
+    let items = complete_suppress(
+        "/app/src/Screen.java",
+        "package com.example;\nclass Screen {}",
+        &[],
+    );
+    let kotlin_class = completion_for(&items, "kotlin.Suppress");
+    assert!(kotlin_class.additional_text_edits.is_some());
+    let foreign = completion_for(&items, "androidx.test.filters.Suppress");
+    assert_eq!(
+        kotlin_class.sort_text, foreign.sort_text,
+        "no default-import rank in Java"
+    );
+}
+
+#[test]
+fn star_imported_class_shadows_default_imported_class() {
+    // With `import androidx.test.filters.*`, a bare `Suppress` binds to the
+    // star-imported class: choosing `kotlin.Suppress` must add its import.
+    let items = complete_suppress(
+        "/app/src/Screen.kt",
+        "package com.example\nimport androidx.test.filters.*\nclass Screen",
+        &[(
+            "/lib/androidx/test/filters/Suppress.kt",
+            "package androidx.test.filters\nannotation class Suppress",
+        )],
+    );
+    let kotlin_class = completion_for(&items, "kotlin.Suppress");
+    assert!(
+        kotlin_class.additional_text_edits.is_some(),
+        "shadowed default import needs an explicit import"
+    );
 }
 
 #[test]
