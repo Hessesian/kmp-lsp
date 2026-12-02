@@ -1767,3 +1767,126 @@ fn extension_self_shadow_does_not_produce_a_false_diagnostic() {
         "must not diagnose the self-shadowed call, got: {diags:?}"
     );
 }
+
+/// A compiled-JAR class as the sidecar emits it: `kind: "class"` with its package and
+/// no parameter list — its constructors are not indexed.
+fn jar_class_symbol(name: &str, pkg: &str) -> crate::sidecar::SidecarSymbol {
+    crate::sidecar::SidecarSymbol {
+        kind: "class".to_owned(),
+        pkg: pkg.to_owned(),
+        top_level: true,
+        ..jar_symbol(name, &format!("class {name}"), "")
+    }
+}
+
+/// Index `symbols` through the real sidecar path (`populate_from_symbols`): one URI per
+/// JAR, `jar_symbol_packages` populated.
+fn populate_jar(idx: &Indexer, jar_path: &str, symbols: &[crate::sidecar::SidecarSymbol]) {
+    crate::indexer::jar::populate_from_symbols(idx, jar_path.as_ref(), symbols);
+}
+
+#[test]
+fn compiled_jar_class_constructor_call_no_false_positive() {
+    // `java.io.File("a", "b")` / `TextStyle(fontSize = …)`: the sidecar indexes the
+    // class but not its constructors, so its arity is unknown — not zero. Before the
+    // fix every such call warned "expected at most 0 argument(s)".
+    let usage_src = concat!(
+        "package app\n",
+        "import java.io.File\n",
+        "fun test() {\n",
+        "    val file = File(\n",
+        "        \"a\",\n",
+        "        \"b\",\n",
+        "    )\n",
+        "}\n",
+    );
+    let (uri, idx, src) = setup(&[("/a.kt", usage_src)]);
+    populate_jar(
+        &idx,
+        "/home/test/.gradle/rt.jar",
+        &[jar_class_symbol("File", "java.io")],
+    );
+
+    let diagnostics = run_diagnostics(&idx, &uri, &src);
+    assert!(
+        diagnostics.is_empty(),
+        "constructor call of a compiled-JAR class must not be flagged; got: {diagnostics:?}"
+    );
+}
+
+#[test]
+fn compiled_jar_class_does_not_shadow_composable() {
+    // The case from the field: `Text(line, style = …)` where an unrelated compiled-JAR
+    // class `Text` (e.g. `org.jdom2.Text`) was the only candidate the index offered.
+    let usage_src = concat!(
+        "package app\n",
+        "fun show(line: String) {\n",
+        "    Text(\n",
+        "        line,\n",
+        "        maxLines = 1,\n",
+        "    )\n",
+        "}\n",
+    );
+    let (uri, idx, src) = setup(&[("/a.kt", usage_src)]);
+    populate_jar(
+        &idx,
+        "/home/test/.gradle/jdom2.jar",
+        &[jar_class_symbol("Text", "org.jdom2")],
+    );
+
+    let diagnostics = run_diagnostics(&idx, &uri, &src);
+    assert!(
+        diagnostics.is_empty(),
+        "an unrelated compiled-JAR class must not produce an arity warning; got: {diagnostics:?}"
+    );
+}
+
+#[test]
+fn compiled_jar_class_beside_same_package_function_not_flagged() {
+    // Why the envelope is widened instead of dropping compiled-JAR classes as candidates:
+    // with a same-package `fun File(path: String)` and `import java.io.File`, dropping the
+    // class would leave only the 1-parameter function and flag the valid `File("a", "b")`.
+    let (uri, idx, src) = setup(&[
+        (
+            "/util.kt",
+            "package app\nfun File(path: String): String = path\n",
+        ),
+        (
+            "/a.kt",
+            concat!(
+                "package app\n",
+                "import java.io.File\n",
+                "fun test() {\n",
+                "    val file = File(\"a\", \"b\")\n",
+                "}\n",
+            ),
+        ),
+    ]);
+    populate_jar(
+        &idx,
+        "/home/test/.gradle/rt.jar",
+        &[jar_class_symbol("File", "java.io")],
+    );
+
+    let diagnostics = run_diagnostics(&idx, &uri, &src);
+    assert!(
+        diagnostics.is_empty(),
+        "File(\"a\", \"b\") resolves to the imported java.io.File constructor; got: {diagnostics:?}"
+    );
+}
+
+#[test]
+fn workspace_class_constructor_arity_still_checked() {
+    // Source classes carry their primary constructor, so a real arity error is still reported.
+    let (uri, idx, src) = setup(&[(
+        "/a.kt",
+        concat!(
+            "class Point(val x: Int, val y: Int)\n",
+            "fun test() {\n",
+            "    Point(1, 2, 3)\n",
+            "}\n",
+        ),
+    )]);
+    let diagnostics = run_diagnostics(&idx, &uri, &src);
+    assert_eq!(diagnostics.len(), 1, "got: {diagnostics:?}");
+}
