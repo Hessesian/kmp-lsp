@@ -3357,3 +3357,152 @@ fn scan_gradle_jars_split_returns_jars_in_path_order() {
         assert_eq!(jars, sorted, "{label} JARs must come back in path order");
     }
 }
+/// `sourceJarPatterns` scopes the sources crawl: with a workspace root whose
+/// `workspace.json` lists `["com.example.keep"]`, a same-cached `com.example.skip`
+/// sources JAR must never parse, while the matching one still indexes.
+#[test]
+fn index_sources_jars_respects_workspace_source_jar_patterns() {
+    let gradle_home = tempfile::tempdir().unwrap();
+    write_sources_jar(
+        gradle_home.path(),
+        "com.example",
+        "keep",
+        "1.0.0",
+        &[(
+            "com/example/keep/Keep.kt",
+            "package com.example.keep\n\nclass Keep\n",
+        )],
+    );
+    write_sources_jar(
+        gradle_home.path(),
+        "com.example",
+        "skip",
+        "1.0.0",
+        &[(
+            "com/example/skip/Skip.kt",
+            "package com.example.skip\n\nclass Skip\n",
+        )],
+    );
+
+    // Warm the parse cache unscoped first (both JARs cached), so the scoped
+    // run below proves the filter also governs cache hits — not just parses.
+    let cache_dir = tempfile::tempdir().unwrap();
+    let warmup_indexer = idx();
+    let warmup_total = crate::indexer::jar::index_sources_jars(
+        &warmup_indexer,
+        Some(gradle_home.path()),
+        Some(cache_dir.path()),
+    );
+    assert!(warmup_total > 0, "unscoped warmup must parse both JARs");
+    assert!(
+        warmup_indexer.definitions.get("Skip").is_some(),
+        "precondition: unscoped warmup indexes Skip into the cache"
+    );
+
+    let workspace_root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        workspace_root.path().join("workspace.json"),
+        r#"{"sourceJarPatterns": ["com.example.keep"]}"#,
+    )
+    .unwrap();
+
+    let indexer = idx();
+    indexer
+        .workspace_root
+        .set(workspace_root.path().to_path_buf());
+    let total = crate::indexer::jar::index_sources_jars(
+        &indexer,
+        Some(gradle_home.path()),
+        Some(cache_dir.path()),
+    );
+    assert!(total > 0, "the matching JAR must still parse");
+    assert!(
+        indexer.definitions.get("Keep").is_some(),
+        "Keep class from the matching JAR should be in definitions"
+    );
+    assert!(
+        indexer.definitions.get("Skip").is_none(),
+        "Skip class from the filtered-out JAR must not be indexed, even though it is in the warm cache"
+    );
+}
+
+/// An explicitly empty `sourceJarPatterns` list parses no sources JARs at
+/// all — the documented off switch for the crawl.
+#[test]
+fn index_sources_jars_parses_none_with_empty_patterns() {
+    let gradle_home = tempfile::tempdir().unwrap();
+    write_sources_jar(
+        gradle_home.path(),
+        "com.example",
+        "keep",
+        "1.0.0",
+        &[(
+            "com/example/keep/Keep.kt",
+            "package com.example.keep\n\nclass Keep\n",
+        )],
+    );
+    let workspace_root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        workspace_root.path().join("workspace.json"),
+        r#"{"sourceJarPatterns": []}"#,
+    )
+    .unwrap();
+
+    let indexer = idx();
+    indexer
+        .workspace_root
+        .set(workspace_root.path().to_path_buf());
+    let cache_dir = tempfile::tempdir().unwrap();
+    let total = crate::indexer::jar::index_sources_jars(
+        &indexer,
+        Some(gradle_home.path()),
+        Some(cache_dir.path()),
+    );
+    assert_eq!(total, 0, "empty pattern list must parse no sources JARs");
+    assert!(
+        indexer.definitions.get("Keep").is_none(),
+        "Keep must not be indexed when the pattern list is empty"
+    );
+}
+
+/// Without a `workspace.json` (or without the key), the crawl stays unscoped:
+/// both JARs parse, exactly as before this knob existed.
+#[test]
+fn index_sources_jars_unscoped_without_patterns_key() {
+    let gradle_home = tempfile::tempdir().unwrap();
+    write_sources_jar(
+        gradle_home.path(),
+        "com.example",
+        "keep",
+        "1.0.0",
+        &[(
+            "com/example/keep/Keep.kt",
+            "package com.example.keep\n\nclass Keep\n",
+        )],
+    );
+    write_sources_jar(
+        gradle_home.path(),
+        "com.example",
+        "skip",
+        "1.0.0",
+        &[(
+            "com/example/skip/Skip.kt",
+            "package com.example.skip\n\nclass Skip\n",
+        )],
+    );
+
+    let workspace_root = tempfile::tempdir().unwrap();
+    let indexer = idx();
+    indexer
+        .workspace_root
+        .set(workspace_root.path().to_path_buf());
+    let cache_dir = tempfile::tempdir().unwrap();
+    let total = crate::indexer::jar::index_sources_jars(
+        &indexer,
+        Some(gradle_home.path()),
+        Some(cache_dir.path()),
+    );
+    assert!(total > 0, "end-to-end index should parse the JARs");
+    assert!(indexer.definitions.get("Keep").is_some());
+    assert!(indexer.definitions.get("Skip").is_some());
+}
