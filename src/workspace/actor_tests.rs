@@ -86,6 +86,76 @@ async fn initialize_sets_workspace_root() {
     );
 }
 
+/// Shared-session relay regression: a second `initialize` for the SAME
+/// root after the first scan completed must not re-run the scan (and the
+/// JAR crawl behind it). The joining client signals completion
+/// immediately and files added after the first scan stay unindexed until
+/// a real reindex — proving no rescan ran.
+#[tokio::test]
+async fn second_initialize_for_same_ready_root_skips_rescan() {
+    let indexer = Arc::new(Indexer::new());
+    let tmp = temp_dir();
+    let root = tmp.path().to_path_buf();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src/First.kt"),
+        "package com.example\nclass FirstThing\n",
+    )
+    .unwrap();
+
+    let (actor, tx) = make_actor(Arc::clone(&indexer));
+    tokio::spawn(actor.run());
+
+    let root_config = |root: std::path::PathBuf| Config {
+        root,
+        explicit_source_paths: Vec::new(),
+        ignore_patterns: Vec::new(),
+        jar_paths: Vec::new(),
+        pin_workspace: false,
+    };
+
+    let (first_completion_tx, first_completion_rx) = oneshot::channel();
+    tx.send(Event::Initialize {
+        config: root_config(root.clone()),
+        completion_tx: Some(first_completion_tx),
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), first_completion_rx)
+        .await
+        .expect("first scan must complete")
+        .expect("first completion channel must fire");
+    let idx = Arc::clone(&indexer);
+    poll_until(
+        move || idx.definitions.contains_key("FirstThing"),
+        Duration::from_secs(5),
+    )
+    .await;
+    // Let the actor clear its in-progress flags via scan_done.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    std::fs::write(
+        root.join("src/Second.kt"),
+        "package com.example\nclass SecondThing\n",
+    )
+    .unwrap();
+    let (second_completion_tx, second_completion_rx) = oneshot::channel();
+    tx.send(Event::Initialize {
+        config: root_config(root.clone()),
+        completion_tx: Some(second_completion_tx),
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), second_completion_rx)
+        .await
+        .expect("second initialize must complete promptly via the skip path")
+        .expect("second completion channel must fire");
+    assert!(
+        !indexer.definitions.contains_key("SecondThing"),
+        "skipped rescan must not index files added after the first scan"
+    );
+}
+
 #[tokio::test]
 async fn initialize_writes_explicit_source_paths() {
     let indexer = Arc::new(Indexer::new());

@@ -171,9 +171,11 @@ fn install_panic_hook() {
 fn make_backend(client: tower_lsp::Client) -> backend::Backend {
     let indexer = Arc::new(indexer::Indexer::new());
     let (event_tx, event_rx) = mpsc::channel(64);
+    let progress_reporter = Arc::new(backend::LspProgressReporter::new());
+    progress_reporter.register_client(client.clone());
     let actor = workspace::Actor::new(
         Arc::clone(&indexer),
-        Arc::new(backend::LspProgressReporter(client.clone())),
+        progress_reporter,
         event_rx,
         Some(client.clone()),
     );
@@ -183,31 +185,42 @@ fn make_backend(client: tower_lsp::Client) -> backend::Backend {
 
 /// Session state shared by every connection a singleton holder process
 /// serves (its own stdio client plus the shared TCP endpoint): one
-/// `Indexer`, one workspace actor. The actor's progress reporter is bound
-/// to the first connection's client; per-connection `Backend`s still
-/// publish diagnostics/completions through their own client.
+/// `Indexer`, one workspace actor, and one progress reporter broadcasting
+/// to every registered connection client (each connection's client waits
+/// on the indexing token for its own initialize). Per-connection
+/// `Backend`s still publish diagnostics/completions through their own
+/// client.
 struct SharedSessionState {
     indexer: Arc<indexer::Indexer>,
     event_tx: mpsc::Sender<workspace::Event>,
+    progress_reporter: Arc<backend::LspProgressReporter>,
 }
 
 fn create_shared_session_state(client: tower_lsp::Client) -> Arc<SharedSessionState> {
     let indexer = Arc::new(indexer::Indexer::new());
     let (event_tx, event_rx) = mpsc::channel(64);
+    let progress_reporter = Arc::new(backend::LspProgressReporter::new());
     let actor = workspace::Actor::new(
         Arc::clone(&indexer),
-        Arc::new(backend::LspProgressReporter(client.clone())),
+        Arc::clone(&progress_reporter),
         event_rx,
         Some(client),
     );
     tokio::spawn(actor.run());
-    Arc::new(SharedSessionState { indexer, event_tx })
+    Arc::new(SharedSessionState {
+        indexer,
+        event_tx,
+        progress_reporter,
+    })
 }
 
 fn backend_on_shared_session_state(
     shared_state: &SharedSessionState,
     client: tower_lsp::Client,
 ) -> backend::Backend {
+    shared_state
+        .progress_reporter
+        .register_client(client.clone());
     backend::Backend::new(
         client,
         Arc::clone(&shared_state.indexer),

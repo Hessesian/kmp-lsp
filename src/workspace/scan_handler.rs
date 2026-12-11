@@ -78,7 +78,28 @@ impl<R: ProgressReporter + 'static> ScanHandler<R> {
         config: Config,
         completion_tx: Option<oneshot::Sender<()>>,
     ) {
+        let root_before_initialize = self.current_root();
         let data = self.apply_config(config).await;
+        // Shared-session second initialize for the SAME root (singleton
+        // relay): when this root's scan already completed and no scan or
+        // JAR crawl is in flight, re-running both would re-crawl JARs for
+        // minutes while the joining client waits on indexing progress.
+        // Signal completion immediately instead; a different root, or any
+        // in-flight work, keeps the normal enqueue path below.
+        let no_work_in_flight = !self.is_scanning()
+            && !self
+                .jar_indexing_in_progress
+                .load(std::sync::atomic::Ordering::Acquire);
+        if root_before_initialize.as_deref() == Some(data.root.as_path()) && no_work_in_flight {
+            log::info!(
+                "Actor: initialize for already-indexed root {} — skipping redundant scan",
+                data.root.display()
+            );
+            if let Some(completion_tx) = completion_tx {
+                let _ = completion_tx.send(());
+            }
+            return;
+        }
         self.enqueue_scan(ScanArgs {
             root: data.root,
             kind: ScanKind::Prioritized {
