@@ -3119,6 +3119,80 @@ fn materialized_cap_evicts_oldest_jar_tier2_but_keeps_tier1() {
     assert!(indexer.qualified.contains_key("com.example.AlphaType"));
 }
 
+/// Eviction recomputes qualified keys from stored `SymbolEntry`s, whose
+/// `container` is `None` exactly when the build-side FQN rule
+/// (`sym.top_level || sym.container.is_empty()`) chose the `pkg.name`
+/// form. Pin both forms end-to-end: a top-level function whose JVM
+/// container is non-empty must register (and evict) as `pkg.name`, and a
+/// member as `pkg.Container.name` — neither key may leak after eviction.
+#[test]
+fn tier2_eviction_removes_top_level_and_member_qualified_keys() {
+    let indexer = idx();
+    let jar_path = "/home/test/.gradle/caches/lib-fqn-1.0.jar";
+    let jar_id = indexer.jar_table.intern(jar_path);
+
+    let top_level_function = SidecarSymbol {
+        name: "topLevelFun".to_owned(),
+        kind: "fun".to_owned(),
+        container: "LibKt".to_owned(),
+        detail: "fun topLevelFun(): Unit".to_owned(),
+        doc: String::new(),
+        type_params: Vec::new(),
+        extension_receiver_type: String::new(),
+        trailing_lambda: false,
+        deprecated: false,
+        pkg: "com.example.fqn".to_owned(),
+        top_level: true,
+        supers: Vec::new(),
+    };
+    let mut member_function =
+        make_sidecar_symbol("memberFun", "fun", "fun memberFun(): Unit", "Outer");
+    member_function.pkg = "com.example.fqn".to_owned();
+    populate_from_symbols(
+        &indexer,
+        jar_path.as_ref(),
+        &[top_level_function, member_function],
+    );
+
+    assert!(indexer
+        .qualified
+        .contains_key("com.example.fqn.topLevelFun"));
+    assert!(
+        !indexer
+            .qualified
+            .contains_key("com.example.fqn.LibKt.topLevelFun"),
+        "top-level symbols register under pkg.name, not pkg.Container.name"
+    );
+    assert!(indexer
+        .qualified
+        .contains_key("com.example.fqn.Outer.memberFun"));
+
+    indexer.materialized.insert(jar_id);
+    indexer
+        .materialized_recency
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(jar_id);
+    crate::indexer::jar::enforce_materialized_cap(&indexer, 0);
+
+    assert!(
+        !indexer.materialized.contains(&jar_id),
+        "cap 0 must evict the only materialized JAR"
+    );
+    assert!(
+        !indexer
+            .qualified
+            .contains_key("com.example.fqn.topLevelFun"),
+        "top-level qualified key must not leak after eviction"
+    );
+    assert!(
+        !indexer
+            .qualified
+            .contains_key("com.example.fqn.Outer.memberFun"),
+        "member qualified key must not leak after eviction"
+    );
+}
+
 // ── workspace_has_jvm_sources (Gradle-cache scan gate) ──────────────────────
 
 /// A Swift-only workspace must NOT trigger the global Gradle-cache JAR
