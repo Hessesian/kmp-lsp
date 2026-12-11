@@ -189,14 +189,25 @@ pub(crate) fn build_fill_when_action(
 ///
 /// Scans the CST for every `when_expression` node and emits a warning
 /// diagnostic on each one that has missing branches.
+#[cfg(test)]
 pub(crate) fn when_diagnostics(indexer: &Indexer, uri: &Url) -> Vec<Diagnostic> {
+    let Some(live_doc) = indexer.live_doc(uri) else {
+        return Vec::new();
+    };
+    when_diagnostics_with_doc(indexer, uri, &live_doc)
+}
+
+/// Doc-based core of [`when_diagnostics`], shared with the pull-diagnostics
+/// path (`textDocument/diagnostic`), which resolves its `LiveDoc` via
+/// `live_doc_or_parse` and therefore cannot rely on a stored live tree.
+pub(crate) fn when_diagnostics_with_doc(
+    indexer: &Indexer,
+    uri: &Url,
+    live_doc: &LiveDoc,
+) -> Vec<Diagnostic> {
     if crate::Language::from_path(uri.path()) != crate::Language::Kotlin {
         return Vec::new();
     }
-    let live_doc = match indexer.live_doc(uri) {
-        Some(doc) => doc,
-        None => return Vec::new(),
-    };
     let root = live_doc.tree.root_node();
 
     let diag_start = std::time::Instant::now();
@@ -205,7 +216,7 @@ pub(crate) fn when_diagnostics(indexer: &Indexer, uri: &Url) -> Vec<Diagnostic> 
     let mut type_members_cache = TypeMembersCache::new();
     collect_when_nodes(
         root,
-        &live_doc,
+        live_doc,
         indexer,
         uri,
         &mut diagnostics,

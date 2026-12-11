@@ -19,6 +19,7 @@ pub(crate) mod completion;
 pub(crate) mod completion_context;
 pub(crate) mod cursor;
 pub(crate) mod definition;
+pub(crate) mod diagnostics;
 pub(crate) mod fill_when;
 pub(crate) mod folding;
 pub(crate) mod highlight;

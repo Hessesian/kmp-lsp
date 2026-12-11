@@ -1,18 +1,6 @@
-use crate::types::SyntaxError;
-use tower_lsp::lsp_types::*;
-
-pub(crate) fn syntax_diagnostics(errors: &[SyntaxError]) -> Vec<Diagnostic> {
-    errors
-        .iter()
-        .map(|e| Diagnostic {
-            range: e.range,
-            severity: Some(DiagnosticSeverity::ERROR),
-            source: Some("kmp-lsp".into()),
-            message: e.message.clone(),
-            ..Default::default()
-        })
-        .collect()
-}
+//! Backend helper tests. The `syntax_diagnostics` conversion this module
+//! used to host moved down to `crate::features::diagnostics` (features is
+//! the lower layer; the layering ratchet forbids features -> backend).
 
 #[cfg(test)]
 #[path = "helpers_tests.rs"]
