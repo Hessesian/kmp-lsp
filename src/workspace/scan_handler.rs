@@ -59,11 +59,18 @@ impl<R: ProgressReporter + 'static> ScanHandler<R> {
     ///
     /// Marks the current scan complete and starts any pending follow-up.
     pub(crate) fn on_scan_completed(&self) {
-        let maybe_next = {
+        let (maybe_next, completion_waiters) = {
             let mut queue = self.scan_queue.lock().unwrap();
             queue.completed();
-            queue.try_start()
+            let completion_waiters = queue.take_completion_waiters();
+            let maybe_next = queue.try_start();
+            (maybe_next, completion_waiters)
         };
+        // Same-root joiners parked during this scan complete now, even if
+        // a follow-up scan starts next.
+        for completion_waiter in completion_waiters {
+            let _ = completion_waiter.send(());
+        }
         if let Some(args) = maybe_next {
             self.execute_scan(args);
         }
@@ -78,7 +85,48 @@ impl<R: ProgressReporter + 'static> ScanHandler<R> {
         config: Config,
         completion_tx: Option<oneshot::Sender<()>>,
     ) {
+        let root_before_initialize = self.current_root();
         let data = self.apply_config(config).await;
+        // Same-root re-initialize (shared-session relay join): NEVER
+        // enqueue — enqueueing while a scan is in flight bumps the
+        // generation, aborting the holder's running scan and restarting
+        // the cold index from scratch on every join. Instead: park this
+        // initialize's completion signal on the in-flight scan (fired by
+        // `on_scan_completed`), or complete immediately when no scan is
+        // running. A different root keeps the normal enqueue path below.
+        if root_before_initialize.as_deref() == Some(data.root.as_path()) {
+            let mut completion_tx = completion_tx;
+            let parked_waiter_count = {
+                let mut queue = self.scan_queue.lock().unwrap();
+                if queue.is_in_progress() {
+                    if let Some(parked_tx) = completion_tx.take() {
+                        queue.park_completion_waiter(parked_tx);
+                    }
+                    Some(queue.waiter_count())
+                } else {
+                    None
+                }
+            };
+            match parked_waiter_count {
+                Some(waiter_count) => {
+                    log::info!(
+                        "Actor: initialize for root {} joins the in-flight scan \
+                         ({waiter_count} waiter(s) parked)",
+                        data.root.display()
+                    );
+                }
+                None => {
+                    log::info!(
+                        "Actor: initialize for already-indexed root {} — skipping redundant scan",
+                        data.root.display()
+                    );
+                    if let Some(completion_tx) = completion_tx {
+                        let _ = completion_tx.send(());
+                    }
+                }
+            }
+            return;
+        }
         self.enqueue_scan(ScanArgs {
             root: data.root,
             kind: ScanKind::Prioritized {
@@ -150,6 +198,19 @@ impl<R: ProgressReporter + 'static> ScanHandler<R> {
             reset_before_scan: true,
             expected_generation: 0,
         });
+        // Mirror `handle_reindex`: materialization and Tier-1 state from
+        // the old root must not survive the switch (stale JarIds point at
+        // manifests about to be rebuilt for the new root).
+        self.indexer.materialized.clear();
+        self.indexer.materialization_failed.clear();
+        self.indexer.jar_qualified.clear();
+        self.indexer.jar_bare_names.clear();
+        self.indexer.jar_extension_receivers.clear();
+        self.indexer
+            .materialized_recency
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         // Re-index JARs for the new workspace root.
         self.spawn_jar_indexing();
     }
@@ -543,6 +604,8 @@ fn index_compiled_jars_phase(
         std::time::Duration::from_millis(100),
     )?;
 
+    // Intentionally unscoped: compiled JARs stay Tier 1 (path-only) until
+    // materialized on demand, so listing all of them costs no symbol memory.
     let gradle_paths = if workspace_uses_gradle_cache {
         crate::indexer::jar::scan_gradle_jars(None)
     } else {
