@@ -332,6 +332,57 @@ fn collect_all_jars(dir: &Path, out: &mut Vec<PathBuf>) {
 
 // ── Sources-JAR auto-mount ─────────────────────────────────────────────────────
 
+/// Union of every module's resolved Gradle dependencies in this workspace.
+/// Empty when no real `workspace.json` module data is present.
+pub(crate) fn gradle_meta_dependencies(
+    indexer: &crate::indexer::Indexer,
+) -> std::collections::HashSet<crate::gradle_cache::GradleMeta> {
+    let guard = indexer
+        .module_dependencies
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.values().flatten().cloned().collect()
+}
+
+/// Keep only sources JARs the workspace's modules actually depend on.
+/// No dependency data (or `KMP_LSP_SOURCES_JAR_SCOPE=off`) keeps every JAR:
+/// the filter is a memory saving, never a correctness requirement.
+///
+/// Matching is by `(group, artifact)` only, never the full GAV: the scan
+/// has already deduped to the highest *cached* version per `(group,
+/// artifact)`, which may be newer than the version this workspace pins —
+/// a version-exact filter would silently drop that artifact's sources.
+pub(crate) fn scope_sources_jars_to_workspace(
+    indexer: &crate::indexer::Indexer,
+    sources: Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    let scope_disabled = std::env::var("KMP_LSP_SOURCES_JAR_SCOPE")
+        .map(|value| value.eq_ignore_ascii_case("off"))
+        .unwrap_or(false);
+    let dependencies = gradle_meta_dependencies(indexer);
+    if scope_disabled || dependencies.is_empty() {
+        return sources;
+    }
+    let dependency_group_artifacts: std::collections::HashSet<(String, String)> = dependencies
+        .iter()
+        .map(|dependency| (dependency.group.clone(), dependency.artifact.clone()))
+        .collect();
+    let total = sources.len();
+    let kept: Vec<PathBuf> = sources
+        .into_iter()
+        .filter(|jar_path| {
+            crate::gradle_cache::parse_jar_meta(jar_path).is_some_and(|meta| {
+                dependency_group_artifacts.contains(&(meta.group, meta.artifact))
+            })
+        })
+        .collect();
+    log::info!(
+        "jar: scoped sources JARs to workspace dependencies: {} kept of {total}",
+        kept.len()
+    );
+    kept
+}
+
 /// Index *-sources.jar files from the Gradle cache by unpacking them
 /// in-memory and parsing each `.kt` / `.java` entry with tree-sitter.
 ///
@@ -351,6 +402,7 @@ pub(crate) fn index_sources_jars(
     cache_dir: Option<&Path>,
 ) -> usize {
     let sources = scan_gradle_sources_jars(gradle_home);
+    let sources = scope_sources_jars_to_workspace(indexer, sources);
     if sources.is_empty() {
         log::debug!("jar: no sources JARs found in Gradle cache");
         return 0;
@@ -381,6 +433,58 @@ pub(crate) fn index_sources_jars(
     }
 
     total_symbols
+}
+
+/// Fill empty symbol docs from preceding KDoc/Javadoc in `lines`.
+///
+/// Source-indexed symbols carry no doc (hover extracts it live from
+/// `FileData.lines`); once lines are stripped for library retention, hover
+/// falls back to `SymbolEntry::doc`, so the text must be captured first.
+fn backfill_symbol_docs(symbols: &mut [SymbolEntry], lines: &[String]) {
+    if lines.is_empty() {
+        return;
+    }
+    for symbol in symbols.iter_mut() {
+        if !symbol.doc().is_empty() {
+            continue;
+        }
+        let declaration_line = symbol.selection_range.start.line as usize;
+        if declaration_line == 0 {
+            continue;
+        }
+        if let Some(doc_text) = crate::indexer::doc::extract_doc_comment(lines, declaration_line) {
+            symbol.cold = pack_cold_fields(
+                symbol.type_params().to_vec(),
+                symbol.extension_receiver().to_owned(),
+                symbol.extension_receiver_type().to_owned(),
+                doc_text,
+            );
+        }
+    }
+}
+
+/// Backfill symbol docs, then drop runtime-unneeded fields (full source
+/// text, imports, RHS inference tables) via
+/// [`crate::indexer::cache::strip_library_file_data`].
+///
+/// The on-disk sources-JAR cache keeps complete entries; only the resident
+/// copy is stripped. Files with no doc to backfill skip the extra clone.
+fn stripped_sources_file_data(file_data: &FileData) -> Arc<FileData> {
+    let has_doc_to_backfill = file_data.symbols.iter().any(|symbol| {
+        symbol.doc().is_empty()
+            && symbol.selection_range.start.line > 0
+            && crate::indexer::doc::extract_doc_comment(
+                &file_data.lines,
+                symbol.selection_range.start.line as usize,
+            )
+            .is_some()
+    });
+    if !has_doc_to_backfill {
+        return crate::indexer::cache::strip_library_file_data(file_data);
+    }
+    let mut cloned_file_data = (*file_data).clone();
+    backfill_symbol_docs(&mut cloned_file_data.symbols, &file_data.lines);
+    crate::indexer::cache::strip_library_file_data(&cloned_file_data)
 }
 
 /// Split sources JARs into cache hits (returning ready-to-apply contributions
@@ -415,7 +519,7 @@ fn partition_sources_jars(
                         crate::indexer::apply::derive_supertypes(&uri, &file_entry.file_data);
                     cached_contributions.push(crate::indexer::apply::contributions_from_data(
                         &uri,
-                        Arc::clone(&file_entry.file_data),
+                        stripped_sources_file_data(&file_entry.file_data),
                         file_entry.content_hash,
                         &supertypes,
                     ));
@@ -457,7 +561,13 @@ fn parse_missed_sources_jars(
             }
         };
 
-        let parsed = parse_jar_entries(entries);
+        let mut parsed = parse_jar_entries(entries);
+        // Capture KDoc into symbol cold fields now, while source lines are
+        // still available: the resident copy is stripped at apply time, and
+        // the on-disk cache copy keeps the doc for future cache hits.
+        for result in &mut parsed.results {
+            backfill_symbol_docs(&mut result.data.symbols, &result.data.lines);
+        }
 
         if parsed.complete {
             let files: Vec<super::sources_jar_cache::SourcesFileEntry> = parsed
@@ -489,12 +599,18 @@ fn parse_missed_sources_jars(
             );
         }
 
-        all_contributions.extend(
-            parsed
-                .results
-                .iter()
-                .map(crate::indexer::apply::file_contributions),
-        );
+        // Contributions are built from the STRIPPED copy so cold (miss)
+        // and warm (cache-hit) indexing agree on which symbols land in
+        // `definitions`/`qualified`/`extension_by_receiver` — the cache
+        // insert above keeps the full data on disk.
+        all_contributions.extend(parsed.results.iter().map(|result| {
+            crate::indexer::apply::contributions_from_data(
+                &result.uri,
+                stripped_sources_file_data(&result.data),
+                result.content_hash,
+                &result.supertypes,
+            )
+        }));
     }
 
     all_contributions
@@ -512,8 +628,9 @@ pub(crate) struct ParsedJarEntries {
 /// pairs and runs the parse + apply phase.  This is the function unit tests
 /// call directly with mocked entries — no Gradle cache walk, no ZIP reading.
 ///
-/// Returns the number of symbols indexed (sum of `result.data.symbols.len()`
-/// across all entries).
+/// Returns the number of symbols indexed (sum of the stripped resident
+/// copies' symbol counts — private/internal members excluded, matching
+/// the cache-hit path).
 #[cfg(test)]
 pub(crate) fn index_jar_entries(
     indexer: &crate::indexer::Indexer,
@@ -526,7 +643,14 @@ pub(crate) fn index_jar_entries(
     let contributions = parsed
         .results
         .iter()
-        .map(crate::indexer::apply::file_contributions)
+        .map(|result| {
+            crate::indexer::apply::contributions_from_data(
+                &result.uri,
+                stripped_sources_file_data(&result.data),
+                result.content_hash,
+                &result.supertypes,
+            )
+        })
         .collect();
     apply_sources_contributions(indexer, contributions)
 }
@@ -544,6 +668,13 @@ fn apply_contribution_to_index(indexer: &crate::indexer::Indexer, contrib: FileC
             source_set: SourceSet::Library,
             ..(*file_data).clone()
         });
+    }
+    // Sources-JAR URIs are synthetic `jar:` URIs that can never be opened as
+    // documents, so retaining full source text only costs resident memory.
+    // Backfill KDoc into symbol cold fields first, then strip (idempotent:
+    // cache-hit contributions already arrive stripped, with empty lines).
+    if !file_data.lines.is_empty() {
+        file_data = stripped_sources_file_data(&file_data);
     }
     indexer.content_hashes.insert(hash_key, hash_val);
     indexer.register_file_uri(&uri_str);
@@ -750,7 +881,9 @@ pub(crate) fn index_jars(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if jar_symbol_cache_guard.is_none() {
-        *jar_symbol_cache_guard = Some(super::jar_cache::load_jar_cache());
+        *jar_symbol_cache_guard = Some(super::jar_cache::JarSymbolCache::from_entries(
+            super::jar_cache::load_jar_cache(),
+        ));
         super::jar_cache::note_jar_cache_loaded(indexer);
     }
     let Some(jar_cache) = jar_symbol_cache_guard.as_mut() else {
@@ -767,7 +900,7 @@ pub(crate) fn index_jars(
         let path_key = path.to_string_lossy().to_string();
 
         // Cache hit — borrow entry directly without cloning the symbols vec.
-        if let Some(entry) = jar_cache.get(&path_key) {
+        if let Some(entry) = jar_cache.get_mut(&path_key) {
             if super::jar_cache::cache_entry_is_fresh(entry, path) {
                 let count = populate_from_symbols(indexer, path, &entry.symbols);
                 total += count;
@@ -826,6 +959,168 @@ pub(crate) fn index_jars(
     total
 }
 
+/// How many fully materialized JARs stay resident.
+/// `KMP_LSP_MAX_MATERIALIZED_JARS` overrides.
+const DEFAULT_MAX_MATERIALIZED_JARS: usize = 256;
+
+fn max_materialized_jars() -> usize {
+    std::env::var("KMP_LSP_MAX_MATERIALIZED_JARS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(DEFAULT_MAX_MATERIALIZED_JARS)
+}
+
+/// Remove the per-JAR symbol maps keyed by synthetic URI: `jar_files`,
+/// the `jar_uri_to_defs`/`jar_definitions` reverse-index entries, and
+/// `jar_symbol_packages`. O(symbols in this JAR) via the reverse index —
+/// this is the same-JAR replacement cleanup `populate_from_symbols` runs
+/// before re-inserting, so it must stay off the whole-map scans below.
+fn remove_jar_symbol_maps(indexer: &crate::indexer::Indexer, fake_uri: &Url) {
+    let fake_uri_str = fake_uri.to_string();
+    indexer.jar_files.remove(&fake_uri_str);
+    if let Some((_, names)) = indexer.jar_uri_to_defs.remove(&fake_uri_str) {
+        for name in &names {
+            if let Some(mut entry) = indexer.jar_definitions.get_mut(name) {
+                entry.retain(|location| location.uri != *fake_uri);
+                if entry.is_empty() {
+                    drop(entry);
+                    indexer.jar_definitions.remove(name);
+                }
+            }
+        }
+    }
+    indexer.jar_symbol_packages.remove(&fake_uri_str);
+}
+
+/// Remove every Tier-2 entry owned by the JAR at `fake_uri`:
+/// [`remove_jar_symbol_maps`], this JAR's `extension_by_receiver` slots,
+/// `qualified` entries interned to this JAR's `FileId`, and its
+/// `library_uris` registration. Tier-1 maps (`jar_bare_names`,
+/// `jar_qualified`, `jar_extension_receivers`) are untouched — eviction
+/// only drops the expensive materialized copy, never the manifest that
+/// lets a later request re-materialize the JAR. Owned extension/qualified
+/// keys are recomputed from the JAR's own symbols, so eviction stays
+/// O(symbols in this JAR); it still runs on LRU eviction only, never on
+/// the populate path.
+pub(crate) fn evict_jar_at_uri(indexer: &crate::indexer::Indexer, fake_uri: &Url) {
+    let fake_uri_str = fake_uri.to_string();
+    // Capture this JAR's owned keys BEFORE removing its symbol maps:
+    // extension receiver slots come from its symbols' receivers, and
+    // qualified keys are recomputed with the same FQN formula
+    // `build_jar_file_data` used (per-symbol package, else the JAR
+    // package; container form only for members). Scoping removal to
+    // these candidates keeps eviction O(symbols in this JAR) instead of
+    // scanning both whole maps.
+    let mut owned_receiver_keys: Vec<String> = Vec::new();
+    let mut owned_qualified_keys: Vec<String> = Vec::new();
+    if let Some(jar_file_data) = indexer.jar_files.get(&fake_uri_str) {
+        let symbol_packages = indexer.jar_symbol_packages.get(&fake_uri_str);
+        for (symbol_index, symbol) in jar_file_data.symbols.iter().enumerate() {
+            let receiver = symbol.extension_receiver();
+            if !receiver.is_empty()
+                && !owned_receiver_keys
+                    .iter()
+                    .any(|owned_receiver| owned_receiver == receiver)
+            {
+                owned_receiver_keys.push(receiver.to_owned());
+            }
+            let symbol_package = symbol_packages
+                .as_ref()
+                .and_then(|packages| packages.get(symbol_index))
+                .filter(|package| !package.is_empty())
+                .or(jar_file_data.package.as_ref());
+            if let Some(package) = symbol_package {
+                let qualified_key = match &symbol.container {
+                    Some(container) => format!("{package}.{container}.{}", symbol.name),
+                    None => format!("{package}.{}", symbol.name),
+                };
+                owned_qualified_keys.push(qualified_key);
+            }
+        }
+    }
+    remove_jar_symbol_maps(indexer, fake_uri);
+    for receiver in &owned_receiver_keys {
+        let mut became_empty = false;
+        if let Some(mut entries) = indexer.extension_by_receiver.get_mut(receiver) {
+            entries.retain(|extension| extension.file_uri != fake_uri_str);
+            became_empty = entries.is_empty();
+        }
+        if became_empty {
+            indexer.extension_by_receiver.remove(receiver);
+        }
+    }
+    let jar_file_id = indexer.file_table.intern(fake_uri);
+    for qualified_key in &owned_qualified_keys {
+        // Confirm the entry still points at this JAR: a parsed
+        // sources-JAR/workspace entry for the same FQN must survive.
+        let owned_by_this_jar = indexer
+            .qualified
+            .get(qualified_key)
+            .is_some_and(|entry| entry.value().file == jar_file_id);
+        if owned_by_this_jar {
+            indexer.qualified.remove(qualified_key);
+        }
+    }
+    indexer.library_uris.remove(&fake_uri_str);
+}
+
+/// Evict one fully materialized JAR (Tier 2) by `JarId`, resolving its
+/// synthetic URI exactly as `populate_from_symbols` builds it. Leaves
+/// `materialization_failed` untouched: a later request may re-materialize.
+pub(crate) fn evict_jar(indexer: &crate::indexer::Indexer, jar_id: crate::types::JarId) {
+    if let Some(path_str) = indexer.jar_table.path(jar_id) {
+        let path = Path::new(&path_str);
+        let fake_uri_string = match Url::from_file_path(path) {
+            Ok(file_url) => format!("jar:{file_url}"),
+            Err(()) => format!("jar:file://{}", path.display()),
+        };
+        if let Ok(fake_uri) = Url::parse(&fake_uri_string) {
+            evict_jar_at_uri(indexer, &fake_uri);
+        }
+    }
+    indexer.materialized.remove(&jar_id);
+    let mut recency = indexer
+        .materialized_recency
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    recency.retain(|existing_jar_id| *existing_jar_id != jar_id);
+}
+
+/// Record a fresh materialization in the LRU recency list (dedup-push),
+/// then evict least-recently-used JARs until the resident count is within
+/// the configured cap.
+fn note_jar_materialized(indexer: &crate::indexer::Indexer, jar_id: crate::types::JarId) {
+    {
+        let mut recency = indexer
+            .materialized_recency
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        recency.retain(|existing_jar_id| *existing_jar_id != jar_id);
+        recency.push(jar_id);
+    }
+    enforce_materialized_cap(indexer, max_materialized_jars());
+}
+
+/// Evict oldest materialized JARs while `materialized.len()` exceeds
+/// `cap`. Stops when the recency list runs dry (JARs materialized without
+/// a recency note are never evicted by the LRU — conservative, never
+/// evicting data a caller is about to read).
+pub(crate) fn enforce_materialized_cap(indexer: &crate::indexer::Indexer, cap: usize) {
+    while indexer.materialized.len() > cap {
+        let oldest_jar_id = {
+            let mut recency = indexer
+                .materialized_recency
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if recency.is_empty() {
+                break;
+            }
+            recency.remove(0)
+        };
+        evict_jar(indexer, oldest_jar_id);
+    }
+}
+
 /// Insert symbols for one JAR into the indexer.  Returns the symbol count.
 pub(crate) fn populate_from_symbols(
     indexer: &crate::indexer::Indexer,
@@ -859,19 +1154,9 @@ pub(crate) fn populate_from_symbols(
     };
     let fake_uri_str = fake_uri.to_string();
 
-    // Remove stale data for this JAR using reverse index.
-    if let Some((_, names)) = indexer.jar_uri_to_defs.remove(&fake_uri_str) {
-        for name in &names {
-            if let Some(mut entry) = indexer.jar_definitions.get_mut(name) {
-                entry.retain(|l| l.uri != fake_uri);
-                if entry.is_empty() {
-                    drop(entry);
-                    indexer.jar_definitions.remove(name);
-                }
-            }
-        }
-    }
-    indexer.jar_files.remove(&fake_uri_str);
+    // Remove stale data for this JAR (same-JAR re-population replaces the
+    // previous Tier-2 entries wholesale).
+    remove_jar_symbol_maps(indexer, &fake_uri);
 
     build_jar_file_data(indexer, &fake_uri, &fake_uri_str, sidecar_symbols)
 }
@@ -1238,6 +1523,7 @@ pub(crate) fn materialize_jar_on_demand(
     let count = index_jars(indexer, std::slice::from_ref(&path), sidecar);
     if count > 0 {
         indexer.materialized.insert(jar_id);
+        note_jar_materialized(indexer, jar_id);
         true
     } else {
         indexer.materialization_failed.insert(jar_id);
@@ -1428,12 +1714,17 @@ fn promote_candidates_bounded(
     any_materialized
 }
 
-/// True when the memoized on-disk jar-symbol cache holds a FRESH entry for
-/// `jar_id`'s path — i.e. materializing it is a pure in-memory
-/// `populate_from_symbols` with no sidecar IPC. Lazily decodes the cache on
-/// first use (the same one-time memoization `index_jars` performs; whichever
-/// runs first pays it). The guard is dropped on return — callers re-lock the
-/// same mutex inside `index_jars`, which is non-reentrant.
+/// True when materializing `jar_id` needs no sidecar IPC budget: the
+/// bounded resident cache holds a FRESH entry for its path. The cache is
+/// decoded at most once per Indexer (the same memoization `index_jars`
+/// performs; whichever runs first pays it, then the bounded window trims
+/// residency to budget) — accurate classification is what keeps the
+/// caller's per-request promotion budget strict, so an optimistic
+/// "unloaded means cache-backed" shortcut would silently spend one extra
+/// uncounted sidecar attempt per request. Once loaded, a miss (evicted
+/// or absent) returns `false` without any further disk decode. The guard
+/// is dropped on return — callers re-lock the same mutex inside
+/// `index_jars`, which is non-reentrant.
 fn jar_symbol_cache_is_fresh_for(
     indexer: &crate::indexer::Indexer,
     jar_id: crate::types::JarId,
@@ -1446,13 +1737,15 @@ fn jar_symbol_cache_is_fresh_for(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if jar_symbol_cache_guard.is_none() {
-        *jar_symbol_cache_guard = Some(super::jar_cache::load_jar_cache());
+        *jar_symbol_cache_guard = Some(super::jar_cache::JarSymbolCache::from_entries(
+            super::jar_cache::load_jar_cache(),
+        ));
         super::jar_cache::note_jar_cache_loaded(indexer);
     }
-    let Some(jar_cache) = jar_symbol_cache_guard.as_ref() else {
+    let Some(jar_cache) = jar_symbol_cache_guard.as_mut() else {
         return false;
     };
-    jar_cache.get(&path_str).is_some_and(|entry| {
+    jar_cache.get_mut(&path_str).is_some_and(|entry| {
         super::jar_cache::cache_entry_is_fresh(entry, std::path::Path::new(&path_str))
     })
 }

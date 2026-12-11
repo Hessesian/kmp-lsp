@@ -181,6 +181,85 @@ fn make_backend(client: tower_lsp::Client) -> backend::Backend {
     backend::Backend::new(client, indexer, event_tx)
 }
 
+/// Session state shared by every connection a singleton holder process
+/// serves (its own stdio client plus the shared TCP endpoint): one
+/// `Indexer`, one workspace actor. The actor's progress reporter is bound
+/// to the first connection's client; per-connection `Backend`s still
+/// publish diagnostics/completions through their own client.
+struct SharedSessionState {
+    indexer: Arc<indexer::Indexer>,
+    event_tx: mpsc::Sender<workspace::Event>,
+}
+
+fn create_shared_session_state(client: tower_lsp::Client) -> Arc<SharedSessionState> {
+    let indexer = Arc::new(indexer::Indexer::new());
+    let (event_tx, event_rx) = mpsc::channel(64);
+    let actor = workspace::Actor::new(
+        Arc::clone(&indexer),
+        Arc::new(backend::LspProgressReporter(client.clone())),
+        event_rx,
+        Some(client),
+    );
+    tokio::spawn(actor.run());
+    Arc::new(SharedSessionState { indexer, event_tx })
+}
+
+fn backend_on_shared_session_state(
+    shared_state: &SharedSessionState,
+    client: tower_lsp::Client,
+) -> backend::Backend {
+    backend::Backend::new(
+        client,
+        Arc::clone(&shared_state.indexer),
+        shared_state.event_tx.clone(),
+    )
+}
+
+/// `LspService::new` factory over a lazily-created shared session: the
+/// first connection creates the session state, later connections reuse it.
+fn shared_backend_factory(
+    shared_cell: Arc<std::sync::OnceLock<Arc<SharedSessionState>>>,
+) -> impl Fn(tower_lsp::Client) -> backend::Backend {
+    move |client| {
+        let shared_state = shared_cell.get_or_init(|| create_shared_session_state(client.clone()));
+        backend_on_shared_session_state(shared_state, client)
+    }
+}
+
+/// Serve the holder's shared TCP endpoint: one relayed client at a time
+/// (a second simultaneous client is refused and falls back to a
+/// standalone stdio session of its own).
+fn spawn_shared_endpoint(
+    listener: tokio::net::TcpListener,
+    shared_cell: Arc<std::sync::OnceLock<Arc<SharedSessionState>>>,
+) {
+    tokio::spawn(async move {
+        let client_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        loop {
+            let (stream, peer) = match listener.accept().await {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    log::warn!("instance_lock: shared endpoint accept failed: {error}");
+                    break;
+                }
+            };
+            if client_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                log::warn!("instance_lock: shared endpoint busy — refusing second client {peer}");
+                drop(stream);
+                continue;
+            }
+            let busy_flag = Arc::clone(&client_busy);
+            let backend_factory = shared_backend_factory(Arc::clone(&shared_cell));
+            tokio::spawn(async move {
+                let (reader, writer) = tokio::io::split(stream);
+                let (service, socket) = LspService::new(backend_factory);
+                Server::new(reader, writer, socket).serve(service).await;
+                busy_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+    });
+}
+
 /// Initialise logging.
 ///
 /// If `KMP_LSP_LOG_FILE` is set, or `/tmp/kmp-lsp.log` exists, log at
@@ -296,15 +375,72 @@ async fn async_main() {
         }
     }
 
-    // Default: stdio transport
+    // Default: stdio transport — singleton per candidate workspace root.
+    // The first process for a root holds the instance lock and serves a
+    // shared TCP endpoint backed by the same session state; later
+    // processes relay their stdio to it instead of building a second
+    // index (and a second sidecar).
+    let candidate_root = workspace::instance_lock::candidate_workspace_root();
+    let shared_listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+        Ok(listener) => Some(listener),
+        Err(error) => {
+            log::warn!("instance_lock: cannot bind shared endpoint: {error} — serving standalone");
+            None
+        }
+    };
+    let lock_outcome = match &shared_listener {
+        Some(listener) => match listener.local_addr() {
+            Ok(address) => {
+                workspace::instance_lock::InstanceLock::try_acquire(&candidate_root, address.port())
+                    .ok()
+            }
+            Err(_) => None,
+        },
+        None => None,
+    };
+    let shared_session_cell = Arc::new(std::sync::OnceLock::new());
+    let mut _instance_lock_guard = None;
+    match lock_outcome {
+        Some(workspace::instance_lock::InstanceLockOutcome::AlreadyRunning { pid, port }) => {
+            eprintln!("kmp-lsp: sharing the running server (pid {pid}) on 127.0.0.1:{port}");
+            match workspace::instance_lock::share_running_server(port).await {
+                Ok(()) => std::process::exit(0),
+                Err(relay_error) => {
+                    log::warn!(
+                        "instance_lock: relay to pid {pid} failed ({relay_error}) — \
+                         removing stale lock and serving standalone"
+                    );
+                    let _ = std::fs::remove_file(workspace::instance_lock::lock_path_for_root(
+                        &candidate_root,
+                    ));
+                }
+            }
+        }
+        Some(workspace::instance_lock::InstanceLockOutcome::Acquired(lock)) => {
+            _instance_lock_guard = Some(lock);
+            if let Some(listener) = shared_listener {
+                spawn_shared_endpoint(listener, Arc::clone(&shared_session_cell));
+            }
+        }
+        None => {}
+    }
+
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
-    let (service, socket) = LspService::new(make_backend);
+    let (service, socket) = LspService::new(shared_backend_factory(shared_session_cell));
     Server::new(stdin, stdout, socket).serve(service).await;
     // The LSP session has ended (client sent `exit` or closed the connection).
     // Exit cleanly instead of waiting for `drop(runtime)` to drain the actor
     // task, which blocks indefinitely because the actor's rx channel never closes.
     // The `shutdown` handler already started a cache write in spawn_blocking;
     // process::exit(0) is correct here — the runtime drain on stdio exit is unreliable.
+    // Release the instance lock explicitly: `process::exit` skips `Drop`,
+    // and while stale-lock reclamation (dead pid) would recover on the
+    // next start, removing the file now lets it acquire without probing.
+    // Note the coupling: exiting here also ends any relayed session — a
+    // joined editor's server process observes EOF and its editor restarts
+    // it standalone (fresh lock). The shared session's lifetime is the
+    // holder process's lifetime by design.
+    drop(_instance_lock_guard);
     std::process::exit(0);
 }

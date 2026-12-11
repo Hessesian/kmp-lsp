@@ -20,7 +20,7 @@
 /// - Converts `@param`, `@return`, `@throws` tags to bold Markdown headings
 /// - Skips `@suppress`, `@hide`, `@internal` — not user-facing
 /// - Strips `[LinkText](url)` Markdown links from KDoc `[Symbol]` references
-pub(super) fn extract_doc_comment(lines: &[String], decl_line: usize) -> Option<String> {
+pub(crate) fn extract_doc_comment(lines: &[String], decl_line: usize) -> Option<String> {
     if decl_line == 0 || decl_line >= lines.len() {
         return None;
     }

@@ -90,6 +90,148 @@ pub(crate) struct JarCacheEntry {
     pub symbols: Vec<SidecarSymbol>,
 }
 
+/// How much decoded JAR symbol data stays resident by default.
+/// `KMP_LSP_JAR_CACHE_BUDGET_MB` overrides (megabytes).
+const DEFAULT_JAR_CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+fn jar_cache_budget_from_env() -> usize {
+    std::env::var("KMP_LSP_JAR_CACHE_BUDGET_MB")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .map(|megabytes| megabytes * 1024 * 1024)
+        .unwrap_or(DEFAULT_JAR_CACHE_BUDGET_BYTES)
+}
+
+/// Approximate resident heap bytes for one entry (string/vec capacities).
+/// A heuristic for budget enforcement, not an exact allocation accounting.
+fn jar_cache_entry_bytes(entry: &JarCacheEntry) -> usize {
+    std::mem::size_of::<JarCacheEntry>()
+        + entry.symbols.capacity() * std::mem::size_of::<SidecarSymbol>()
+        + entry
+            .symbols
+            .iter()
+            .map(|symbol| {
+                symbol.name.capacity()
+                    + symbol.kind.capacity()
+                    + symbol.container.capacity()
+                    + symbol.detail.capacity()
+                    + symbol.doc.capacity()
+                    + symbol.extension_receiver_type.capacity()
+                    + symbol.pkg.capacity()
+                    + symbol.type_params.capacity() * std::mem::size_of::<String>()
+                    + symbol
+                        .type_params
+                        .iter()
+                        .map(|type_param| type_param.capacity())
+                        .sum::<usize>()
+                    + symbol.supers.capacity() * std::mem::size_of::<String>()
+                    + symbol
+                        .supers
+                        .iter()
+                        .map(|super_name| super_name.capacity())
+                        .sum::<usize>()
+            })
+            .sum::<usize>()
+}
+
+/// Bounded most-recently-used view of the on-disk JAR symbol cache.
+///
+/// The on-disk file remains the source of truth: an evicted entry is a
+/// miss, re-fetched from the sidecar and re-inserted (see module docs).
+/// Eviction keeps at least the single most-recent entry even when it alone
+/// exceeds the budget, so a tiny budget degrades to one-entry residency
+/// rather than thrashing on every lookup.
+pub(crate) struct JarSymbolCache {
+    entries: HashMap<String, JarCacheEntry>,
+    recency: HashMap<String, u64>,
+    clock: u64,
+    resident_bytes: usize,
+    budget_bytes: usize,
+}
+
+impl JarSymbolCache {
+    pub(crate) fn from_entries(entries: HashMap<String, JarCacheEntry>) -> Self {
+        Self::with_budget(entries, jar_cache_budget_from_env())
+    }
+
+    pub(crate) fn with_budget(
+        entries: HashMap<String, JarCacheEntry>,
+        budget_bytes: usize,
+    ) -> Self {
+        let mut recency: HashMap<String, u64> = HashMap::with_capacity(entries.len());
+        let mut clock = 0_u64;
+        let mut resident_bytes = 0_usize;
+        for (jar_path, entry) in &entries {
+            clock += 1;
+            recency.insert(jar_path.clone(), clock);
+            resident_bytes += jar_cache_entry_bytes(entry);
+        }
+        let mut cache = Self {
+            entries,
+            recency,
+            clock,
+            resident_bytes,
+            budget_bytes,
+        };
+        cache.evict_over_budget();
+        cache
+    }
+
+    pub(crate) fn get_mut(&mut self, jar_path: &str) -> Option<&mut JarCacheEntry> {
+        if !self.entries.contains_key(jar_path) {
+            return None;
+        }
+        self.touch(jar_path);
+        self.entries.get_mut(jar_path)
+    }
+
+    pub(crate) fn insert(&mut self, jar_path: String, entry: JarCacheEntry) {
+        let inserted_entry_bytes = jar_cache_entry_bytes(&entry);
+        if let Some(previous_entry) = self.entries.insert(jar_path.clone(), entry) {
+            self.resident_bytes -= jar_cache_entry_bytes(&previous_entry);
+        }
+        self.resident_bytes += inserted_entry_bytes;
+        self.touch(&jar_path);
+        self.evict_over_budget();
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Merge this resident window into `on_disk` before a save; resident
+    /// entries win conflicts, on-disk entries never loaded or since evicted
+    /// survive — the on-disk file never shrinks.
+    pub(crate) fn merge_into(&self, on_disk: &mut HashMap<String, JarCacheEntry>) {
+        for (jar_path, entry) in &self.entries {
+            on_disk.insert(jar_path.clone(), entry.clone());
+        }
+    }
+
+    fn touch(&mut self, jar_path: &str) {
+        self.clock += 1;
+        let stamp = self.clock;
+        self.recency.insert(jar_path.to_owned(), stamp);
+    }
+
+    fn evict_over_budget(&mut self) {
+        while self.resident_bytes > self.budget_bytes && self.entries.len() > 1 {
+            let least_recently_used_path = self
+                .recency
+                .iter()
+                .min_by_key(|(_, stamp)| *stamp)
+                .map(|(jar_path, _)| jar_path.clone());
+            let Some(jar_path) = least_recently_used_path else {
+                break;
+            };
+            if let Some(evicted_entry) = self.entries.remove(&jar_path) {
+                self.resident_bytes -= jar_cache_entry_bytes(&evicted_entry);
+            }
+            self.recency.remove(&jar_path);
+        }
+    }
+}
+
 fn cache_path() -> std::path::PathBuf {
     crate::util::xdg_cache_base()
         .join("kmp-lsp")
@@ -151,6 +293,7 @@ fn record_cache_file_fingerprint(path: &Path) {
     }
 }
 
+#[cfg(test)]
 fn cache_file_changed_since_last_seen(path: &Path) -> bool {
     let current = file_fingerprint(path);
     let recorded = CACHE_FILE_FINGERPRINTS
@@ -204,6 +347,7 @@ pub(crate) fn load_jar_cache() -> HashMap<String, JarCacheEntry> {
 /// survive — make the cache grow monotonically. The extra load is
 /// acceptable: saves happen only on cache-miss materializations (rare once
 /// warm) and at crawl end.
+#[cfg(test)]
 pub(crate) fn save_jar_cache(entries: &HashMap<String, JarCacheEntry>) {
     #[cfg(test)]
     SAVE_JAR_CACHE_CALLS.with(|count| count.set(count.get() + 1));
@@ -233,9 +377,15 @@ pub(crate) fn save_jar_cache(entries: &HashMap<String, JarCacheEntry>) {
         } else {
             entries
         };
+    write_jar_cache_file(&path, entries_to_write);
+}
+
+/// Serialize `entries` to `path` atomically (temp file + rename) and record
+/// the new file fingerprint.
+fn write_jar_cache_file(path: &Path, entries: &HashMap<String, JarCacheEntry>) {
     let cache = JarCacheRef {
         version: JAR_CACHE_VERSION,
-        entries: entries_to_write,
+        entries,
     };
     let bytes = match bincode::serialize(&cache) {
         Ok(b) => b,
@@ -250,13 +400,39 @@ pub(crate) fn save_jar_cache(entries: &HashMap<String, JarCacheEntry>) {
         log::warn!("jar_cache: write temp error: {e}");
         return;
     }
-    if let Err(e) = std::fs::rename(&tmp, &path) {
+    if let Err(e) = std::fs::rename(&tmp, path) {
         log::warn!("jar_cache: rename error: {e}");
         let _ = std::fs::remove_file(&tmp);
     } else {
-        record_cache_file_fingerprint(&path);
+        record_cache_file_fingerprint(path);
         log::debug!("jar_cache: saved {} entries", entries.len());
     }
+}
+
+/// Persist the bounded resident cache without shrinking the on-disk file:
+/// load the on-disk map, merge the resident window over it (resident
+/// entries win), and write the union back. Entries evicted from residency
+/// or never loaded survive on disk. A newly inserted entry that was
+/// evicted again before its pending save lands is simply re-fetched from
+/// the sidecar on next use — a miss, never stale data.
+pub(crate) fn save_jar_symbol_cache(cache: &JarSymbolCache) {
+    #[cfg(test)]
+    SAVE_JAR_CACHE_CALLS.with(|count| count.set(count.get() + 1));
+    let path = cache_path();
+    if let Some(parent) = path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            log::warn!("jar_cache: cannot create cache dir: {e}");
+            return;
+        }
+    }
+    let mut merged_entries = load_jar_cache();
+    cache.merge_into(&mut merged_entries);
+    log::debug!(
+        "jar_cache: saving {} entries total ({} resident)",
+        merged_entries.len(),
+        cache.len()
+    );
+    write_jar_cache_file(&path, &merged_entries);
 }
 
 // Test-only instrumentation: counts, per test thread, how many times
@@ -284,9 +460,9 @@ pub(crate) struct JarCacheSaveThrottle {
     pub(crate) last_save: Option<std::time::Instant>,
 }
 
-/// Throttled wrapper around [`save_jar_cache`] for the on-demand promotion
-/// path. `index_jars` runs once per promoted JAR there, and each save
-/// serializes and writes the ENTIRE memoized map — on a real
+/// Throttled wrapper around [`save_jar_symbol_cache`] for the on-demand
+/// promotion path. `index_jars` runs once per promoted JAR there, and each
+/// save serializes and writes the ENTIRE merged cache — on a real
 /// multi-hundred-MB cache, one whole-map write per cold JAR turned a
 /// cache-heal storm (40+ cold promotions in a minute) into 40+ full
 /// serialize+write cycles inside interactive requests, pushing completion
@@ -294,18 +470,19 @@ pub(crate) struct JarCacheSaveThrottle {
 /// when nothing has been persisted yet this session, then coalesce until
 /// [`JAR_CACHE_SAVE_PENDING_LIMIT`] entries accumulate or
 /// [`JAR_CACHE_SAVE_DEBOUNCE`] elapses. Suppressed entries stay in the
-/// memoized map (which every save writes in full, so nothing is ever
-/// dropped — only deferred); the LSP `shutdown` handler flushes the tail via
+/// bounded resident window and are merged over the on-disk map at save
+/// time; an entry evicted from residency before its save lands is simply
+/// re-fetched on next use. The LSP `shutdown` handler flushes the tail via
 /// [`flush_pending_jar_cache_save`], and a crash loses at most the pending
-/// tail — re-fetched and re-saved on next use, since the memoized map is
-/// rebuilt from the same immutable JARs.
+/// tail — re-fetched and re-saved on next use, since the cache is rebuilt
+/// from the same immutable JARs.
 ///
 /// Callers hold the `jar_symbol_cache` mutex (`entries` borrows from it);
 /// the throttle mutex nests INSIDE it — [`flush_pending_jar_cache_save`]
 /// takes them in the same order.
 pub(crate) fn maybe_save_jar_cache_throttled(
     indexer: &crate::indexer::Indexer,
-    entries: &HashMap<String, JarCacheEntry>,
+    entries: &JarSymbolCache,
     newly_added: usize,
 ) {
     let mut throttle = indexer
@@ -323,7 +500,7 @@ pub(crate) fn maybe_save_jar_cache_throttled(
     if !save_is_due {
         return;
     }
-    save_jar_cache(entries);
+    save_jar_symbol_cache(entries);
     throttle.pending_entries = 0;
     throttle.last_save = Some(std::time::Instant::now());
 }
@@ -363,7 +540,7 @@ pub(crate) fn flush_pending_jar_cache_save(indexer: &crate::indexer::Indexer) {
     if throttle.pending_entries == 0 {
         return;
     }
-    save_jar_cache(entries);
+    save_jar_symbol_cache(entries);
     throttle.pending_entries = 0;
     throttle.last_save = Some(std::time::Instant::now());
 }

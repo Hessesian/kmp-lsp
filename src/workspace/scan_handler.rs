@@ -150,6 +150,19 @@ impl<R: ProgressReporter + 'static> ScanHandler<R> {
             reset_before_scan: true,
             expected_generation: 0,
         });
+        // Mirror `handle_reindex`: materialization and Tier-1 state from
+        // the old root must not survive the switch (stale JarIds point at
+        // manifests about to be rebuilt for the new root).
+        self.indexer.materialized.clear();
+        self.indexer.materialization_failed.clear();
+        self.indexer.jar_qualified.clear();
+        self.indexer.jar_bare_names.clear();
+        self.indexer.jar_extension_receivers.clear();
+        self.indexer
+            .materialized_recency
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         // Re-index JARs for the new workspace root.
         self.spawn_jar_indexing();
     }
@@ -543,6 +556,8 @@ fn index_compiled_jars_phase(
         std::time::Duration::from_millis(100),
     )?;
 
+    // Intentionally unscoped: compiled JARs stay Tier 1 (path-only) until
+    // materialized on demand, so listing all of them costs no symbol memory.
     let gradle_paths = if workspace_uses_gradle_cache {
         crate::indexer::jar::scan_gradle_jars(None)
     } else {

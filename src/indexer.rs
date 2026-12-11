@@ -373,6 +373,10 @@ pub(crate) struct Indexer {
     /// JarIds whose full symbol data (Tier 2) has been materialized via
     /// `materialize_jar_on_demand` or the initial-import eager promotion.
     pub(crate) materialized: dashmap::DashSet<crate::types::JarId>,
+    /// Materialized JarIds in promotion order (oldest first); the Tier-2
+    /// LRU evicts from the front once `materialized` exceeds its cap
+    /// (see `jar::enforce_materialized_cap`).
+    pub(crate) materialized_recency: std::sync::Mutex<Vec<crate::types::JarId>>,
     /// JarIds whose Tier-2 materialization was attempted and failed this
     /// session (sidecar crash, etc.) — distinct from `materialized`/absent so
     /// callers don't retry in a loop. See design §Error handling.
@@ -387,10 +391,12 @@ pub(crate) struct Indexer {
     /// hover/completion/goto-def/file-open. A burst of promotions (e.g. many
     /// distinct not-yet-materialized imports touched by one completion
     /// request) paid a full reload+deserialize once per promotion.
-    /// `None` until the first `index_jars` call; populated lazily, then kept
-    /// resident and mutated in place as newly-fetched JARs are added (mirrors
-    /// what gets written back to disk via `save_jar_cache`, so the in-memory
-    /// copy never diverges from what was last persisted).
+    /// `None` until the first `index_jars` call; populated lazily as a
+    /// bounded resident window ([`crate::indexer::jar_cache::JarSymbolCache`])
+    /// over the on-disk cache, and mutated in place as newly-fetched JARs
+    /// are added. Evicted entries are simply re-fetched (or re-read from
+    /// disk only via a fresh decode) on next use; saves merge the resident
+    /// window over the on-disk map so the file never shrinks.
     /// Deliberately NOT cleared by `clear_jar_maps`/`handle_reindex`: JARs in
     /// the Gradle cache are immutable once downloaded (see `jar_cache.rs`
     /// module docs), and each entry's freshness is independently re-checked
@@ -399,7 +405,7 @@ pub(crate) struct Indexer {
     /// previously-loaded entry is still exactly as valid after a reindex as
     /// before one.
     pub(crate) jar_symbol_cache:
-        std::sync::Mutex<Option<HashMap<String, crate::indexer::jar_cache::JarCacheEntry>>>,
+        std::sync::Mutex<Option<crate::indexer::jar_cache::JarSymbolCache>>,
     /// Save-throttle state for the on-demand promotion path (see
     /// `jar_cache::maybe_save_jar_cache_throttled`). Lock order: nests
     /// INSIDE `jar_symbol_cache` — never take `jar_symbol_cache` while
@@ -499,6 +505,7 @@ impl Indexer {
             jar_extension_receivers: DashMap::new(),
             materialized: dashmap::DashSet::new(),
             materialization_failed: dashmap::DashSet::new(),
+            materialized_recency: std::sync::Mutex::new(Vec::new()),
             extension_by_receiver: DashMap::new(),
             jar_symbol_cache: std::sync::Mutex::new(None),
             jar_cache_save_throttle: std::sync::Mutex::new(
@@ -618,6 +625,7 @@ impl Indexer {
         self.completion_epoch.fetch_add(1, Ordering::Release);
         self.sig_cache.clear();
         self.sig_fast_cache.clear();
+        self.extracted_jar_sources.clear();
         // Clear enrichment dedup so symbols are re-attempted after reindex.
         if let Ok(handle) = self.enrichment.read() {
             handle.clear();
@@ -630,6 +638,16 @@ impl Indexer {
         if let Ok(mut guard) = self.enrichment.write() {
             *guard = handle;
         }
+    }
+
+    /// True when a real enrichment worker handle is installed (vs the
+    /// noop placeholder from construction). Shared-session backends use
+    /// this to avoid spawning a second worker on a shared `Indexer`.
+    pub(crate) fn enrichment_is_installed(&self) -> bool {
+        self.enrichment
+            .read()
+            .map(|handle| handle.is_active())
+            .unwrap_or(false)
     }
 
     /// Submit an unresolved symbol for background rg enrichment.
@@ -921,6 +939,12 @@ impl Indexer {
 
     pub(crate) fn remove_indexed_file(&self, uri: &Url) {
         self.files.remove(uri.as_str());
+    }
+
+    /// Drop the recorded content hash for `uri` (file deleted: a recreated
+    /// file must be re-parsed even if its bytes match the deleted one's).
+    pub(crate) fn remove_content_hash(&self, uri: &Url) {
+        self.content_hashes.remove(uri.as_str());
     }
 
     /// One-stop invalidation for "JAR symbols were just populated" (Tier-1

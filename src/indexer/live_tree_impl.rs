@@ -7,6 +7,12 @@ use super::Indexer;
 /// How many parsed unopened files `live_doc_or_parse` remembers.
 const UNOPENED_PARSE_CAPACITY: usize = 32;
 
+/// Soft cap on resident parse trees. Eviction prefers trees whose
+/// document is no longer open; when more than this many documents are
+/// open, residency grows with the open set (bounded by the editor, not
+/// by session length) rather than evicting a live document's tree.
+const MAX_OPEN_LIVE_TREES: usize = 64;
+
 /// A tree parsed from one version of an indexed file: the version is its
 /// source lines, which a `FileData` rebuild (source-set reclassification)
 /// keeps and a re-index replaces.
@@ -56,7 +62,7 @@ impl Indexer {
         let path = uri.path();
         match lang_for_path(path).and_then(|lang| parse_live(content, lang)) {
             Some(doc) => {
-                self.live_trees.insert(uri.to_string(), Arc::new(doc));
+                self.insert_live_tree(uri, Arc::new(doc));
             }
             None => {
                 self.live_trees.remove(uri.as_str());
@@ -66,6 +72,32 @@ impl Indexer {
         // they're derived from the old bytes and would silently answer every
         // repair attempt against stale text otherwise.
         self.repair_candidates.remove(uri.as_str());
+    }
+    /// Store `doc` for `uri`, evicting another tree (with its repair
+    /// candidates) while over [`MAX_OPEN_LIVE_TREES`]. Victims are
+    /// preferred among entries whose document is no longer open (no
+    /// `live_lines` record — closed-doc residue); the just-stored tree
+    /// is never the victim, and when every resident tree belongs to an
+    /// open document the cap yields (an open doc's tree is never evicted
+    /// out from under `live_doc` callers).
+    fn insert_live_tree(&self, uri: &Url, doc: Arc<LiveDoc>) {
+        self.live_trees.insert(uri.to_string(), doc);
+        while self.live_trees.len() > MAX_OPEN_LIVE_TREES {
+            let victim_uri_string = self
+                .live_trees
+                .iter()
+                .find(|entry| {
+                    entry.key() != uri.as_str() && !self.live_lines.contains_key(entry.key())
+                })
+                .map(|entry| entry.key().clone());
+            let Some(victim_uri_string) = victim_uri_string else {
+                break;
+            };
+            let Ok(victim_uri) = Url::parse(&victim_uri_string) else {
+                break;
+            };
+            self.remove_live_tree(&victim_uri);
+        }
     }
 
     /// Return the `LiveDoc` for `uri`, or `None` if the file is not open.
@@ -111,7 +143,7 @@ impl Indexer {
         let doc = parse_live(&content, lang)?;
         let doc = Arc::new(doc);
         if is_open {
-            self.live_trees.insert(uri.to_string(), Arc::clone(&doc));
+            self.insert_live_tree(uri, Arc::clone(&doc));
         }
         Some(doc)
     }
@@ -120,5 +152,33 @@ impl Indexer {
     pub(crate) fn remove_live_tree(&self, uri: &Url) {
         self.live_trees.remove(uri.as_str());
         self.repair_candidates.remove(uri.as_str());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_trees_are_capped_and_newest_retained() {
+        let indexer = Indexer::new();
+        for index in 0..(MAX_OPEN_LIVE_TREES + 2) {
+            let uri = Url::parse(&format!("file:///workspace/File{index}.kt")).unwrap();
+            indexer.store_live_tree(&uri, "class Example {}");
+        }
+        assert!(
+            indexer.live_trees.len() <= MAX_OPEN_LIVE_TREES,
+            "resident live trees must stay capped; got {}",
+            indexer.live_trees.len()
+        );
+        let newest_uri = Url::parse(&format!(
+            "file:///workspace/File{}.kt",
+            MAX_OPEN_LIVE_TREES + 1
+        ))
+        .unwrap();
+        assert!(
+            indexer.live_doc(&newest_uri).is_some(),
+            "the just-stored tree must never be the eviction victim"
+        );
     }
 }
