@@ -59,11 +59,18 @@ impl<R: ProgressReporter + 'static> ScanHandler<R> {
     ///
     /// Marks the current scan complete and starts any pending follow-up.
     pub(crate) fn on_scan_completed(&self) {
-        let maybe_next = {
+        let (maybe_next, completion_waiters) = {
             let mut queue = self.scan_queue.lock().unwrap();
             queue.completed();
-            queue.try_start()
+            let completion_waiters = queue.take_completion_waiters();
+            let maybe_next = queue.try_start();
+            (maybe_next, completion_waiters)
         };
+        // Same-root joiners parked during this scan complete now, even if
+        // a follow-up scan starts next.
+        for completion_waiter in completion_waiters {
+            let _ = completion_waiter.send(());
+        }
         if let Some(args) = maybe_next {
             self.execute_scan(args);
         }
@@ -80,23 +87,43 @@ impl<R: ProgressReporter + 'static> ScanHandler<R> {
     ) {
         let root_before_initialize = self.current_root();
         let data = self.apply_config(config).await;
-        // Shared-session second initialize for the SAME root (singleton
-        // relay): when this root's scan already completed and no scan or
-        // JAR crawl is in flight, re-running both would re-crawl JARs for
-        // minutes while the joining client waits on indexing progress.
-        // Signal completion immediately instead; a different root, or any
-        // in-flight work, keeps the normal enqueue path below.
-        let no_work_in_flight = !self.is_scanning()
-            && !self
-                .jar_indexing_in_progress
-                .load(std::sync::atomic::Ordering::Acquire);
-        if root_before_initialize.as_deref() == Some(data.root.as_path()) && no_work_in_flight {
-            log::info!(
-                "Actor: initialize for already-indexed root {} — skipping redundant scan",
-                data.root.display()
-            );
-            if let Some(completion_tx) = completion_tx {
-                let _ = completion_tx.send(());
+        // Same-root re-initialize (shared-session relay join): NEVER
+        // enqueue — enqueueing while a scan is in flight bumps the
+        // generation, aborting the holder's running scan and restarting
+        // the cold index from scratch on every join. Instead: park this
+        // initialize's completion signal on the in-flight scan (fired by
+        // `on_scan_completed`), or complete immediately when no scan is
+        // running. A different root keeps the normal enqueue path below.
+        if root_before_initialize.as_deref() == Some(data.root.as_path()) {
+            let mut completion_tx = completion_tx;
+            let parked_waiter_count = {
+                let mut queue = self.scan_queue.lock().unwrap();
+                if queue.is_in_progress() {
+                    if let Some(parked_tx) = completion_tx.take() {
+                        queue.park_completion_waiter(parked_tx);
+                    }
+                    Some(queue.waiter_count())
+                } else {
+                    None
+                }
+            };
+            match parked_waiter_count {
+                Some(waiter_count) => {
+                    log::info!(
+                        "Actor: initialize for root {} joins the in-flight scan \
+                         ({waiter_count} waiter(s) parked)",
+                        data.root.display()
+                    );
+                }
+                None => {
+                    log::info!(
+                        "Actor: initialize for already-indexed root {} — skipping redundant scan",
+                        data.root.display()
+                    );
+                    if let Some(completion_tx) = completion_tx {
+                        let _ = completion_tx.send(());
+                    }
+                }
             }
             return;
         }

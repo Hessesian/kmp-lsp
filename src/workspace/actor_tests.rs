@@ -156,6 +156,86 @@ async fn second_initialize_for_same_ready_root_skips_rescan() {
     );
 }
 
+/// Same-root join DURING the first scan: the second initialize must not
+/// enqueue a superseding scan (which bumps the generation and aborts +
+/// restarts the cold index). Both initialize completions fire and the
+/// generation is untouched by the join.
+#[tokio::test]
+async fn second_initialize_during_in_flight_scan_joins_without_generation_bump() {
+    let indexer = Arc::new(Indexer::new());
+    let tmp = temp_dir();
+    let root = tmp.path().to_path_buf();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src/First.kt"),
+        "package com.example\nclass FirstThing\n",
+    )
+    .unwrap();
+
+    let (actor, tx) = make_actor(Arc::clone(&indexer));
+    tokio::spawn(actor.run());
+
+    let root_config = |root: std::path::PathBuf| Config {
+        root,
+        explicit_source_paths: Vec::new(),
+        ignore_patterns: Vec::new(),
+        jar_paths: Vec::new(),
+        pin_workspace: false,
+    };
+
+    let (first_completion_tx, first_completion_rx) = oneshot::channel();
+    tx.send(Event::Initialize {
+        config: root_config(root.clone()),
+        completion_tx: Some(first_completion_tx),
+    })
+    .await
+    .unwrap();
+    // Wait until the first initialize has applied its config (root set
+    // synchronously), then snapshot the generation before joining.
+    let expected_root = root.clone();
+    let idx = Arc::clone(&indexer);
+    poll_until(
+        move || {
+            idx.workspace_root
+                .get()
+                .map(|r| r == expected_root)
+                .unwrap_or(false)
+        },
+        Duration::from_secs(2),
+    )
+    .await;
+    let generation_after_first = indexer
+        .workspace_root
+        .generation_atomic()
+        .load(std::sync::atomic::Ordering::Acquire);
+
+    let (second_completion_tx, second_completion_rx) = oneshot::channel();
+    tx.send(Event::Initialize {
+        config: root_config(root.clone()),
+        completion_tx: Some(second_completion_tx),
+    })
+    .await
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), second_completion_rx)
+        .await
+        .expect("joining initialize must complete")
+        .expect("second completion channel must fire");
+    tokio::time::timeout(Duration::from_secs(10), first_completion_rx)
+        .await
+        .expect("first initialize must still complete (not aborted by the join)")
+        .expect("first completion channel must fire");
+    assert_eq!(
+        indexer
+            .workspace_root
+            .generation_atomic()
+            .load(std::sync::atomic::Ordering::Acquire),
+        generation_after_first,
+        "same-root join must not bump the scan generation"
+    );
+    assert!(indexer.definitions.contains_key("FirstThing"));
+}
+
 #[tokio::test]
 async fn initialize_writes_explicit_source_paths() {
     let indexer = Arc::new(Indexer::new());

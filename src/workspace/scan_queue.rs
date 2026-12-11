@@ -49,6 +49,11 @@ pub(crate) struct ScanQueue {
     pending: Option<ScanArgs>,
     /// `true` while a scan task is running.
     in_progress: bool,
+    /// Completion signals parked by same-root joiners (shared-session
+    /// second `initialize` while a scan is in flight): fired when the
+    /// in-flight scan completes, instead of enqueueing a superseding scan
+    /// that would bump the generation and restart the cold index mid-flight.
+    completion_waiters: Vec<oneshot::Sender<()>>,
 }
 
 impl ScanQueue {
@@ -56,12 +61,28 @@ impl ScanQueue {
         Self {
             pending: None,
             in_progress: false,
+            completion_waiters: Vec::new(),
         }
     }
 
     /// Returns `true` if a scan is currently running.
     pub(crate) fn is_in_progress(&self) -> bool {
         self.in_progress
+    }
+
+    /// Park a completion signal to fire when the in-flight scan completes.
+    pub(crate) fn park_completion_waiter(&mut self, completion_tx: oneshot::Sender<()>) {
+        self.completion_waiters.push(completion_tx);
+    }
+
+    /// Drain parked completion waiters (fired by the caller on scan completion).
+    pub(crate) fn take_completion_waiters(&mut self) -> Vec<oneshot::Sender<()>> {
+        std::mem::take(&mut self.completion_waiters)
+    }
+
+    /// Number of parked completion waiters.
+    pub(crate) fn waiter_count(&self) -> usize {
+        self.completion_waiters.len()
     }
 
     /// Store a new scan request, replacing any previous pending one.
