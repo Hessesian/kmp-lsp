@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Features
+
+- **`sourceJarPatterns` (`workspace.json`) scopes the Gradle sources-JAR crawl** — substring filters on `group.artifact`, so a workspace only parses the libraries it uses instead of every project's jars in the global cache (a full-cache warmup plateaued at ~3.4GB RSS in measurement). Absent means unscoped; only the sources pass is scoped, the compiled-JAR manifest stays global.
 ## 0.27.0
 
 ### Features
