@@ -575,6 +575,22 @@ fn no_errors_on_valid_kotlin() {
 }
 
 #[test]
+fn no_syntax_error_on_annotated_function_type_parameter() {
+    let source = "package ui\n\
+        fun simple(content: @Composable () -> Unit) {}\n\
+        fun withArgument(item: @Composable (Int) -> Unit) {}\n\
+        fun nullableSlot(slot: (@Composable () -> Unit)? = null) {}\n\
+        class Holder(val content: @Composable (String, Int) -> Unit)\n\
+        val property: @Composable () -> Unit = {}\n";
+    let data = parse_kotlin(source);
+    assert!(
+        data.syntax_errors.is_empty(),
+        "annotated function types must parse: {:?}",
+        data.syntax_errors
+    );
+}
+
+#[test]
 fn no_false_positive_file_annotation_single() {
     let data = parse_kotlin("@file:[JvmName(\"Foo\")]\npackage com.example\n");
     assert!(

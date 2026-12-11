@@ -32,7 +32,7 @@ tree-sitter-java = "0.23"
 # BrokkAI's fork, tracking upstream main, published to route around the stall —
 # aliased under the same crate name so every `tree_sitter_kotlin::` path in this
 # codebase keeps working unchanged.
-tree-sitter-kotlin = { package = "brokk-tree-sitter-kotlin", version = "0.4.0" }
+tree-sitter-kotlin = { package = "brokk-tree-sitter-kotlin", version = "0.4.9" }
 # Our own sibling repo (https://github.com/Hessesian/tree-sitter-swift),
 # bumped to tree-sitter 0.26 there (the published 0.1.0 hard-pinned 0.22,
 # which conflicted with the core bump above via Cargo's `links` uniqueness
