@@ -78,15 +78,15 @@ fn is_default_import_type(name: &str) -> bool {
 
 /// Whether `name` is available without an import because a symbol of that name is
 /// declared in a Kotlin default-import package (e.g. `kotlin.Result`, `kotlin.apply`),
-/// or `name` is itself one of the core default-import types.
-///
-/// Checks `jar_definitions`/`definitions` directly (by package), not the narrower
-/// `importable_fqns` cache — that cache only holds container-less symbols recorded
-/// for auto-import completion, and top-level `kotlin.*` functions (`error`, `run`,
-/// `with`, `repeat`, …) aren't reliably captured there, so a `fqns_for_name`-only
-/// check would silently miss them and flag real stdlib calls as missing imports.
+/// or `name` is itself one of the core default-import types or top-level functions.
 pub(super) fn resolvable_via_default_import(indexer: &Indexer, name: &str) -> bool {
     if is_default_import_type(name) {
+        return true;
+    }
+    // Top-level stdlib functions need no import either — and unlike the
+    // package checks below, this needs no indexed data at all, so it holds
+    // on lean setups with no stdlib JAR/sources.
+    if crate::stdlib::is_default_import_function(name) {
         return true;
     }
     // Promote-before-read (zero budget): this runs on the diagnostics/keystroke

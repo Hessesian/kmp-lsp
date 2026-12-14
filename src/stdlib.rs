@@ -481,6 +481,19 @@ pub(crate) static TOP_LEVEL_FUNS: &[StdlibEntry] = &[
     StdlibEntry { name: "lazy",         signature: "fun <T> lazy(mode: LazyThreadSafetyMode, initializer: () -> T): Lazy<T>"},
 ];
 
+/// Whether `name` is a top-level function from Kotlin's default imports
+/// (`kotlin.*` scope functions plus the curated top-level inventory).
+/// Derived from the tables above so the exemption cannot drift from the
+/// inventory; the type entries in [`TOP_LEVEL_FUNS`] (`Pair`/`Triple`,
+/// `data class` signatures) are excluded here — they are covered by the
+/// resolver's type-level default-import check instead.
+pub(crate) fn is_default_import_function(name: &str) -> bool {
+    SCOPE_FUNS
+        .iter()
+        .chain(TOP_LEVEL_FUNS.iter())
+        .any(|entry| entry.name == name && !entry.signature.starts_with("data class "))
+}
+
 // ─── Unified lookup ───────────────────────────────────────────────────────────
 
 /// All stdlib entries merged into one iterator.
