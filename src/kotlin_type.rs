@@ -3,9 +3,6 @@
 //! Holds the only type-string parser of the CST domain, used where no tree
 //! exists (index and sidecar declaration text). Everything here is pure.
 
-// Consumers arrive with the following S1 commits; removed once they land.
-#![allow(dead_code)]
-
 use std::fmt;
 
 use tower_lsp::lsp_types::Url;
@@ -83,6 +80,8 @@ pub(crate) struct FunctionType {
     suspension: Suspension,
 }
 
+// The parts are first read by S3's substitution; until then only tests do.
+#[allow(dead_code)]
 impl FunctionType {
     pub(crate) fn receiver(&self) -> Option<&ResolvedType> {
         self.receiver.as_ref()

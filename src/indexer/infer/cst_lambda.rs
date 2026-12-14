@@ -3,6 +3,7 @@
 use tower_lsp::lsp_types::Url;
 
 use crate::indexer::Indexer;
+use crate::kotlin_type::is_function_type;
 use crate::node_ext::NodeExt;
 use crate::queries::{KIND_CALL_SUFFIX, KIND_LAMBDA_LIT, KIND_VALUE_ARG};
 use crate::types::CursorPos;
@@ -16,9 +17,7 @@ use super::chain::{cst_forward_resolve_receiver_type, resolve_callee_chain};
 use super::deps::{CallableInfo, InferDeps, OuterScopedParams};
 use super::lambda::{lambda_type_nth_input, lambda_type_receiver, RECEIVER_THIS_FNS};
 use super::lambda_resolution::{ExtractedTypeKind, GenericParamSource, LambdaParamResolution};
-use super::sig::{
-    is_lambda_shaped, last_fun_param_type_str, nth_fun_param_type_str, strip_trailing_call_args,
-};
+use super::sig::{last_fun_param_type_str, nth_fun_param_type_str, strip_trailing_call_args};
 use super::type_subst::{
     build_ext_fn_type_subst, find_last_dot_at_depth_zero, is_declared_type_param, is_generic_param,
     mentions_identifier, same_type_constructors, try_substitute_ext_fn_type_param,
@@ -876,7 +875,7 @@ fn type_parameter_bound_by_arguments(
             continue;
         };
         let constrains_the_parameter =
-            mentions_identifier(&declared, extracted) && !is_lambda_shaped(&declared);
+            mentions_identifier(&declared, extracted) && !is_function_type(&declared);
         if !constrains_the_parameter {
             continue;
         }

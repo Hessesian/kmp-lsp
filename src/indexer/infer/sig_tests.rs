@@ -1120,19 +1120,38 @@ fn declaration_signature_does_not_trust_required_count_of_compiled_jar_symbol() 
     );
 }
 
-// ─── is_lambda_shaped ────────────────────────────────────────────────────────
+// ─── trailing-lambda shape ────────────────────────────────────────────────────────
 
 #[test]
-fn receiver_function_types_are_lambda_shaped() {
+fn receiver_function_types_are_function_shaped() {
     for type_text in [
         "Child.() -> Unit",
         "suspend Child.(String) -> Unit",
         "(Child.() -> Unit)?",
         "(String) -> Unit",
     ] {
-        assert!(is_lambda_shaped(type_text), "{type_text}");
+        assert!(
+            crate::kotlin_type::is_function_type(type_text),
+            "{type_text}"
+        );
     }
     for type_text in ["Child", "List<Child.Inner>", "() ", "Map<String, Int>"] {
-        assert!(!is_lambda_shaped(type_text), "{type_text}");
+        assert!(
+            !crate::kotlin_type::is_function_type(type_text),
+            "{type_text}"
+        );
     }
+}
+
+#[test]
+fn function_n_parameter_accepts_a_trailing_lambda() {
+    let candidates = [
+        ("count: Int".to_owned(), (1, 1)),
+        ("block: Function1<Int, Unit>".to_owned(), (1, 1)),
+    ];
+    let shape = super::super::deps::CallShape {
+        arg_count: 1,
+        trailing_lambda: true,
+    };
+    assert_eq!(best_candidate_index(&candidates, shape), Some(1));
 }

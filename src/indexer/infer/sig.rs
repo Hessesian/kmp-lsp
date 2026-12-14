@@ -6,6 +6,7 @@
 //! mutability (`index_content`) and perform disk reads when a symbol is not yet
 //! in the in-memory index.
 
+use crate::kotlin_type::is_function_type;
 use tower_lsp::lsp_types::{SymbolKind, Url};
 
 use crate::indexer::Indexer;
@@ -603,7 +604,7 @@ pub(crate) fn candidate_applies_to_call(
 ) -> bool {
     let lambda_fits = !shape.trailing_lambda
         || last_fun_param_type_str(params_text)
-            .map(|last_param| is_lambda_shaped(&last_param))
+            .map(|last_param| is_function_type(&last_param))
             .unwrap_or(false);
     shape.accepts(required, total) && lambda_fits
 }
@@ -639,7 +640,7 @@ pub(crate) fn best_candidate_index(
         .map(|(text, (required, total))| {
             let arity_ok = shape.accepts(*required, *total);
             let lambda_ok = last_fun_param_type_str(text)
-                .map(|t| is_lambda_shaped(&t))
+                .map(|t| is_function_type(&t))
                 .unwrap_or(false)
                 == shape.trailing_lambda;
             (arity_ok, lambda_ok)
@@ -651,16 +652,6 @@ pub(crate) fn best_candidate_index(
         }
     }
     Some(0)
-}
-
-/// Whether a parameter type string is a Kotlin function type (`(T) -> R`,
-/// `suspend (T) -> R`, `() -> Unit`, …) — i.e. a trailing-lambda call could
-/// supply it.
-pub(crate) fn is_lambda_shaped(type_str: &str) -> bool {
-    let t = type_str.trim();
-    let t = t.strip_prefix("suspend").map(str::trim_start).unwrap_or(t);
-    let is_receiver_function = super::lambda::lambda_type_receiver(t).is_some();
-    (t.starts_with('(') || is_receiver_function) && t.contains("->")
 }
 
 pub(crate) fn is_class_like(kind: SymbolKind) -> bool {
