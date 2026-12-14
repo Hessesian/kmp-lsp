@@ -231,3 +231,15 @@ fn receiver_function_member_beats_inherited_extension() {
     );
     assert_eq!(fixture.this_type().as_deref(), Some("Child"));
 }
+
+/// An annotation on a type argument is not part of the element's name
+/// (`List<@JvmSuppressWildcards Apple>`).
+#[test]
+fn annotated_type_argument_types_the_element() {
+    let fixture = Fixture::new(
+        "annotation class Ann\n\
+         class Apple\n\
+         fun use(items: List<@Ann Apple>) { for (item in items) { item } }\n",
+    );
+    assert_eq!(fixture.local_type("item", 1).as_deref(), Some("Apple"));
+}
