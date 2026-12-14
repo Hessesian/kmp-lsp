@@ -215,8 +215,8 @@ pub(crate) fn enclosing_extension_receiver_at(
         start: position,
         end: position,
     };
-    crate::parser::enclosing_extension_receiver_at(doc.tree.root_node(), &doc.bytes, range)
-        .map(|receiver| receiver.base)
+    crate::parser::enclosing_extension_receiver_at(doc.tree.root_node(), &doc.bytes, range, uri)
+        .and_then(|receiver| receiver.simple_name().map(str::to_owned))
 }
 
 // ─── Main entry point ─────────────────────────────────────────────────────────

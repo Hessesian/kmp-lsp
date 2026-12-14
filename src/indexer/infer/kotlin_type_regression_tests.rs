@@ -177,3 +177,39 @@ fn identifier_expression_type_stays_bare() {
     assert_eq!(fixture.expression_type("items", 1).as_deref(), Some("List"));
     assert_eq!(fixture.expression_type("block", 1), None);
 }
+
+impl Fixture {
+    fn this_type(&self) -> Option<String> {
+        let this = crate::indexer::walk::descendants(self.document.tree.root_node())
+            .find(|node| node.kind() == crate::queries::KIND_THIS_EXPR)
+            .expect("this expression");
+        CstQuery::new(this, &self.document, &self.indexer, &self.uri)
+            .expr_type()
+            .resolved()
+            .map(|resolved| resolved.to_string())
+    }
+}
+
+/// Pins Copilot #339·8335
+#[test]
+fn qualified_receiver_sharing_a_type_parameter_name_is_a_class() {
+    let fixture = Fixture::new("fun <Widget> actual.Widget.read() { this }\n");
+    assert_eq!(fixture.this_type().as_deref(), Some("actual.Widget"));
+}
+
+/// Pins Copilot #339·9577
+#[test]
+fn qualified_receiver_is_not_reanchored_to_an_imported_leaf() {
+    let fixture = Fixture::new(
+        "import other.Widget\n\
+         fun actual.Widget.read() { this.label }\n",
+    );
+    assert_eq!(fixture.this_type().as_deref(), Some("actual.Widget"));
+}
+
+/// Pins the nullable spelling of a type-parameter receiver.
+#[test]
+fn nullable_type_parameter_receiver_is_a_type_parameter() {
+    let fixture = Fixture::new("fun <T> T?.orDefault() { this }\n");
+    assert_eq!(fixture.this_type(), None);
+}

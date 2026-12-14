@@ -50,10 +50,10 @@ use super::chain::{
 };
 use super::cst_symbol::{local_binding_at, local_binding_of, DestructuredValue, LocalBinding};
 use super::deps::{CallShape, InferDeps, ReceiverCall};
-use super::kotlin_type::{ResolvedType, TypeHead, TypeScope};
 use super::lambda::LAMBDA_RESULT_FNS;
 use super::type_subst::build_ext_fn_type_subst;
 use crate::detail_text::ReturnNullability;
+use crate::kotlin_type::{ResolvedType, TypeHead, TypeScope};
 
 // ─── public API ───────────────────────────────────────────────────────────────
 

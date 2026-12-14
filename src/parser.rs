@@ -2,9 +2,10 @@ use std::cell::RefCell;
 use std::sync::OnceLock;
 use std::thread::LocalKey;
 
-use tower_lsp::lsp_types::{Position, Range, SymbolKind};
+use tower_lsp::lsp_types::{Position, Range, SymbolKind, Url};
 use tree_sitter::{Node, Parser, Query, QueryCursor, StreamingIterator};
 
+use crate::kotlin_type::{ResolvedType, TypeHead, TypePath, TypeScope};
 use crate::node_ext::NodeExt;
 use crate::queries::{
     self, KIND_ANNOTATION_TYPE_DECL, KIND_BINDING_PATTERN_KIND, KIND_CALLABLE_REF, KIND_CALL_EXPR,
@@ -1418,6 +1419,7 @@ pub(crate) fn enclosing_extension_receiver_at(
     root: Node,
     bytes: &[u8],
     position: Range,
+    uri: &Url,
 ) -> Option<ExtensionReceiver> {
     let start_point = tree_sitter::Point {
         row: position.start.line as usize,
@@ -1429,32 +1431,23 @@ pub(crate) fn enclosing_extension_receiver_at(
     if base.is_empty() {
         return None;
     }
-    let written = written_extension_receiver(declaration, bytes).unwrap_or_else(|| base.clone());
-    // The whole spelling: `actual.Widget` is a class path, not the type
-    // parameter `Widget` that its leaf shares.
-    let is_type_parameter = is_visible_type_parameter(declaration, written.strip_nullable(), bytes);
+    let receiver_node = declaration.first_child_of_kind(KIND_RECEIVER_TYPE)?;
+    let type_parameters = visible_type_parameters(declaration, bytes);
+    let scope = TypeScope {
+        file: uri,
+        type_parameters: &type_parameters,
+    };
     Some(ExtensionReceiver {
-        base,
-        written,
-        is_type_parameter,
+        receiver: ResolvedType::from_syntax(receiver_node, bytes, &scope),
     })
 }
 
-/// Whether `name` is a type parameter of `declaration` or of a declaration
-/// enclosing it (`class Host<A> { fun A.read() }`).
-fn is_visible_type_parameter(declaration: Node, name: &str, bytes: &[u8]) -> bool {
-    let mut current = Some(declaration);
-    while let Some(scope) = current {
-        let declares_it = scope
-            .extract_type_params(bytes)
-            .iter()
-            .any(|type_parameter| type_parameter == name);
-        if declares_it {
-            return true;
-        }
-        current = scope.parent();
-    }
-    false
+/// The type parameters of `declaration` and of every declaration enclosing it
+/// (`class Host<A> { fun A.read() }`).
+fn visible_type_parameters(declaration: Node, bytes: &[u8]) -> Vec<String> {
+    std::iter::successors(Some(declaration), |scope| scope.parent())
+        .flat_map(|scope| scope.extract_type_params(bytes))
+        .collect()
 }
 
 /// The extension function or property whose body encloses `node`. Local
@@ -1504,25 +1497,25 @@ fn is_anonymous_object_body(node: Node) -> bool {
     })
 }
 
-/// The receiver type exactly as `declaration` spells it, package path,
-/// type arguments and `?` included (`actual.Widget`, `List<Apple>?`).
-fn written_extension_receiver(declaration: Node, bytes: &[u8]) -> Option<String> {
-    let receiver = declaration.first_child_of_kind(KIND_RECEIVER_TYPE)?;
-    let text = receiver.utf8_text(bytes).ok()?;
-    let written = text.lines().map(str::trim).collect::<Vec<_>>().join(" ");
-    (!written.is_empty()).then_some(written)
-}
-
 /// The receiver of an extension function or property.
 pub(crate) struct ExtensionReceiver {
-    /// The receiver type's own simple name: `"List"` for `List<Apple>?`.
-    pub(crate) base: String,
-    /// The receiver type with its type arguments and `?` (`"List<Apple>?"`);
-    /// the simple name alone when it has neither.
-    pub(crate) written: String,
+    pub(crate) receiver: ResolvedType,
+}
+
+impl ExtensionReceiver {
     /// The receiver is one of the declaration's own type parameters
     /// (`fun <T> T.show()`): `this` has no members to look up.
-    pub(crate) is_type_parameter: bool,
+    pub(crate) fn is_type_parameter(&self) -> bool {
+        matches!(self.receiver.head(), TypeHead::TypeParameter(_))
+    }
+
+    /// The receiver type's own simple name: `"List"` for `List<Apple>?`.
+    pub(crate) fn simple_name(&self) -> Option<&str> {
+        match self.receiver.head() {
+            TypeHead::TypeParameter(parameter) => Some(parameter.name()),
+            _ => self.receiver.path().map(TypePath::leaf),
+        }
+    }
 }
 
 /// Find the declaration node at `range` in the tree and extract the text inside

@@ -2064,6 +2064,10 @@ fn interface_misparsed_by_annotation_is_recovered() {
 
 // ── enclosing_extension_receiver_at ──────────────────────────────────────
 
+fn receiver_file() -> tower_lsp::lsp_types::Url {
+    tower_lsp::lsp_types::Url::parse("file:///Receiver.kt").unwrap()
+}
+
 fn enclosing_receiver_at(src: &str, line: u32, character: u32) -> Option<String> {
     let doc = crate::indexer::live_tree::parse_live(src, tree_sitter_kotlin::LANGUAGE.into())
         .expect("must parse");
@@ -2071,8 +2075,8 @@ fn enclosing_receiver_at(src: &str, line: u32, character: u32) -> Option<String>
         start: tower_lsp::lsp_types::Position { line, character },
         end: tower_lsp::lsp_types::Position { line, character },
     };
-    enclosing_extension_receiver_at(doc.tree.root_node(), &doc.bytes, position)
-        .map(|receiver| receiver.base)
+    enclosing_extension_receiver_at(doc.tree.root_node(), &doc.bytes, position, &receiver_file())
+        .and_then(|receiver| receiver.simple_name().map(str::to_owned))
 }
 
 #[test]
@@ -2090,10 +2094,15 @@ fn enclosing_extension_receiver_keeps_the_written_receiver_type() {
             character: 4,
         },
     };
-    let receiver = enclosing_extension_receiver_at(doc.tree.root_node(), &doc.bytes, position)
-        .expect("inside an extension function");
-    assert_eq!(receiver.base, "List");
-    assert_eq!(receiver.written, "List<Apple>?");
+    let receiver = enclosing_extension_receiver_at(
+        doc.tree.root_node(),
+        &doc.bytes,
+        position,
+        &receiver_file(),
+    )
+    .expect("inside an extension function");
+    assert_eq!(receiver.simple_name(), Some("List"));
+    assert_eq!(receiver.receiver.to_string(), "List<Apple>?");
 }
 
 /// A local property is not a new `this`: `val copy = this` still means `Apple`.
@@ -2134,10 +2143,15 @@ fn enclosing_extension_receiver_keeps_a_qualified_receiver_as_written() {
             character: 4,
         },
     };
-    let receiver = enclosing_extension_receiver_at(doc.tree.root_node(), &doc.bytes, position)
-        .expect("inside an extension function");
-    assert_eq!(receiver.base, "Widget");
-    assert_eq!(receiver.written, "actual.Widget");
+    let receiver = enclosing_extension_receiver_at(
+        doc.tree.root_node(),
+        &doc.bytes,
+        position,
+        &receiver_file(),
+    )
+    .expect("inside an extension function");
+    assert_eq!(receiver.simple_name(), Some("Widget"));
+    assert_eq!(receiver.receiver.to_string(), "actual.Widget");
 }
 
 #[test]
@@ -2215,9 +2229,9 @@ fn enclosing_receiver_is_type_parameter(src: &str, needle: &str) -> bool {
         start: tower_lsp::lsp_types::Position { line, character },
         end: tower_lsp::lsp_types::Position { line, character },
     };
-    enclosing_extension_receiver_at(doc.tree.root_node(), &doc.bytes, position)
+    enclosing_extension_receiver_at(doc.tree.root_node(), &doc.bytes, position, &receiver_file())
         .expect("inside an extension")
-        .is_type_parameter
+        .is_type_parameter()
 }
 
 /// `A` is `Host`'s type parameter, not the class `A` declared beside it.

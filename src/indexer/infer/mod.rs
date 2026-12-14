@@ -60,6 +60,8 @@
 //! - `cst_lambda`         — CST-backed ThisLambdaCtx + lambda context helpers
 //! - `lambda_resolution`  — `LambdaParamResolution` typed intermediate (Phase 2)
 //! - `expr_type`   — expression-node type inference (backs `CstQuery::expr_type`)
+//! - `crate::kotlin_type` — the structured type itself (vocabulary layer: the
+//!   parser builds one too)
 //! - `speculative`  — marker-insertion speculative reparse for dot-completion receivers
 
 pub(crate) mod args;
@@ -70,7 +72,6 @@ pub(crate) mod cst_symbol;
 pub(crate) mod deps;
 pub(crate) mod expr_type;
 pub(crate) mod it_this;
-pub(crate) mod kotlin_type;
 pub(crate) mod lambda;
 pub(crate) mod lambda_resolution;
 pub(crate) mod sig;
@@ -93,7 +94,7 @@ use tree_sitter::Node;
 use crate::indexer::live_tree::LiveDoc;
 
 use self::deps::InferDeps;
-pub(crate) use self::kotlin_type::ResolvedType;
+pub(crate) use crate::kotlin_type::ResolvedType;
 
 /// Outcome of resolving something to `T`. Reused across the catalogue so an
 /// agent learns the three outcomes once and reads them off every signature.

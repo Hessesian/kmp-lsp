@@ -216,10 +216,11 @@ impl Indexer {
             doc.tree.root_node(),
             &doc.bytes,
             range,
+            uri,
         ) {
             None => ExtensionThis::NotInExtension,
-            Some(receiver) if receiver.is_type_parameter => ExtensionThis::TypeParameter,
-            Some(receiver) => ExtensionThis::Receiver(receiver.written),
+            Some(receiver) if receiver.is_type_parameter() => ExtensionThis::TypeParameter,
+            Some(receiver) => ExtensionThis::Receiver(receiver.receiver.to_string()),
         }
     }
 

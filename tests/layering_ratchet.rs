@@ -9,7 +9,7 @@
 //! 1  parser  rg                                  syntax and text extraction
 //! 0  util  path_util  str_ext   queries  stdlib  stdlib_tail
 //!    task_runner  sidecar  language  types  workspace_json  gradle_cache
-//!    node_ext  text_utils   vocabulary
+//!    node_ext  kotlin_type  text_utils   vocabulary
 //! ```
 //!
 //! Each `(from, to)` entry below is an upward edge that existed when the
@@ -42,6 +42,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("gradle_cache", 0),
     ("node_ext", 0),
     ("detail_text", 0),
+    ("kotlin_type", 0),
     ("text_utils", 0),
     ("parser", 1),
     ("rg", 1),
