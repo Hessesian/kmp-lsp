@@ -50,35 +50,62 @@ use super::chain::{
 };
 use super::cst_symbol::{local_binding_at, local_binding_of, DestructuredValue, LocalBinding};
 use super::deps::{CallShape, InferDeps, ReceiverCall};
+use super::kotlin_type::{ResolvedType, TypeHead, TypeScope};
 use super::lambda::LAMBDA_RESULT_FNS;
-use super::type_subst::{build_ext_fn_type_subst, split_top_level_commas, type_args_inner};
+use super::type_subst::build_ext_fn_type_subst;
 use crate::detail_text::ReturnNullability;
 
 // ─── public API ───────────────────────────────────────────────────────────────
 
-/// Infer the Kotlin type of `node` as a human-readable string (e.g. `"Int"`).
-///
-/// Returns `None` when the type cannot be determined without compiler
-/// type-resolution (e.g. navigation expressions, generic calls).
+/// Infer the type of `node`. `None` when it cannot be determined without
+/// compiler type-resolution. The answer's written-in file is the anchor a
+/// lookup of its NAME must be resolved against — `uri` itself when the type has
+/// no better origin (a literal, an unannotated local).
+pub(crate) fn infer_expr_type_resolved(
+    node: Node<'_>,
+    bytes: &[u8],
+    deps: &impl InferDeps,
+    uri: &Url,
+) -> Option<ResolvedType> {
+    infer_expr_type_at_depth(node, bytes, deps, uri, 0)
+        .filter(|resolved| !matches!(resolved.head(), TypeHead::Unknown))
+}
+
+/// [`infer_expr_type_resolved`] as text (e.g. `"Int"`).
 pub(crate) fn infer_expr_type(
     node: Node<'_>,
     bytes: &[u8],
     deps: &impl InferDeps,
     uri: &Url,
 ) -> Option<String> {
-    infer_expr_type_at_depth(node, bytes, deps, uri, 0).map(|(type_name, _)| type_name)
+    infer_expr_type_resolved(node, bytes, deps, uri).map(|resolved| resolved.to_string())
 }
 
-/// [`infer_expr_type`] together with the file the answer was written in — the
-/// anchor a lookup of the type's NAME must be resolved against. `uri` itself
-/// when the type has no better origin (a literal, an unannotated local).
+/// [`infer_expr_type`] together with the file the answer was written in.
 pub(crate) fn infer_expr_type_with_origin(
     node: Node<'_>,
     bytes: &[u8],
     deps: &impl InferDeps,
     uri: &Url,
 ) -> Option<(String, Url)> {
-    infer_expr_type_at_depth(node, bytes, deps, uri, 0)
+    infer_expr_type_resolved(node, bytes, deps, uri).map(|resolved| with_origin(&resolved, uri))
+}
+
+fn with_origin(resolved: &ResolvedType, uri: &Url) -> (String, Url) {
+    (resolved.to_string(), resolved.declaring_uri_or(uri).clone())
+}
+
+/// Lowers declaration text where it enters this engine.
+fn lower(type_text: &str, written_in: &Url) -> ResolvedType {
+    let scope = TypeScope {
+        file: written_in,
+        type_parameters: &[],
+    };
+    ResolvedType::from_declaration_text(type_text, &scope)
+}
+
+fn lower_with_origin((type_text, written_in): (String, Url)) -> ResolvedType {
+    lower(&type_text, &written_in)
 }
 
 /// Depth-guarded implementation of [`infer_expr_type`].
@@ -107,29 +134,24 @@ fn infer_expr_type_at_depth(
     deps: &impl InferDeps,
     uri: &Url,
     depth: usize,
-) -> Option<(String, Url)> {
+) -> Option<ResolvedType> {
     if depth >= crate::util::MAX_CST_DESCENT_DEPTH {
         crate::util::report_cst_depth_exceeded!("infer_expr_type_at_depth", node);
         return None;
     }
+    let named = |name: &str| ResolvedType::named(name, uri);
     match node.kind() {
-        KIND_INTEGER_LITERAL => Some(("Int".to_owned(), uri.clone())),
-        KIND_LONG_LITERAL => Some(("Long".to_owned(), uri.clone())),
-        KIND_REAL_LITERAL => {
-            infer_real_literal(node, bytes).map(|type_name| (type_name, uri.clone()))
-        }
-        KIND_STRING_LITERAL | KIND_MULTILINE_STRING_LITERAL => {
-            Some(("String".to_owned(), uri.clone()))
-        }
-        KIND_BOOLEAN_LITERAL => Some(("Boolean".to_owned(), uri.clone())),
-        KIND_NULL_LITERAL => Some(("Nothing?".to_owned(), uri.clone())),
-        KIND_CHARACTER_LITERAL => Some(("Char".to_owned(), uri.clone())),
+        KIND_INTEGER_LITERAL => Some(named("Int")),
+        KIND_LONG_LITERAL => Some(named("Long")),
+        KIND_REAL_LITERAL => infer_real_literal(node, bytes).map(named),
+        KIND_STRING_LITERAL | KIND_MULTILINE_STRING_LITERAL => Some(named("String")),
+        KIND_BOOLEAN_LITERAL => Some(named("Boolean")),
+        KIND_NULL_LITERAL => Some(named("Nothing").nullable()),
+        KIND_CHARACTER_LITERAL => Some(named("Char")),
         k if k == KIND_SIMPLE_IDENT || k == KIND_TYPE_IDENT => {
             infer_ident_type(node, bytes, deps, uri, depth)
         }
-        k if k == KIND_THIS_EXPR => {
-            infer_this_expr_type(node, bytes, deps, uri).map(|type_name| (type_name, uri.clone()))
-        }
+        k if k == KIND_THIS_EXPR => infer_this_expr_type(node, bytes, deps, uri),
         k if k == KIND_NAV_EXPR => infer_navigation_expr_type(node, bytes, deps, uri, depth),
         k if k == KIND_CALL_EXPR => infer_call_expr_type(node, bytes, deps, uri),
         k if k == KIND_CHECK_EXPR
@@ -137,25 +159,20 @@ fn infer_expr_type_at_depth(
             || k == KIND_DISJUNCTION_EXPR
             || k == KIND_CONJUNCTION_EXPR =>
         {
-            Some(("Boolean".to_owned(), uri.clone()))
+            Some(named("Boolean"))
         }
-        k if k == KIND_PREFIX_EXPR => {
-            infer_prefix_expr_type(node, bytes).map(|type_name| (type_name, uri.clone()))
+        k if k == KIND_PREFIX_EXPR => infer_prefix_expr_type(node, bytes).map(named),
+        k if k == KIND_AS_EXPR => infer_as_expr_type(node, bytes, uri),
+        k if k == KIND_IF_EXPR => infer_if_expr_type(node, bytes, deps, uri, depth),
+        k if k == KIND_RANGE_EXPR => {
+            infer_range_expr_type(node, bytes, deps, uri, depth).map(named)
         }
-        k if k == KIND_AS_EXPR => {
-            infer_as_expr_type(node, bytes).map(|type_name| (type_name, uri.clone()))
-        }
-        k if k == KIND_IF_EXPR => infer_if_expr_type(node, bytes, deps, uri, depth)
-            .map(|type_name| (type_name, uri.clone())),
-        k if k == KIND_RANGE_EXPR => infer_range_expr_type(node, bytes, deps, uri, depth)
-            .map(|type_name| (type_name, uri.clone())),
         k if k == KIND_ADDITIVE_EXPR || k == KIND_MULTIPLICATIVE_EXPR => {
             infer_arithmetic_expr_type(node, bytes, deps, uri, depth)
-                .map(|type_name| (type_name, uri.clone()))
+                .map(|type_name| named(&type_name))
         }
         k if k == KIND_PARENTHESIZED_EXPR => {
             infer_parenthesized_expr_type(node, bytes, deps, uri, depth)
-                .map(|type_name| (type_name, uri.clone()))
         }
         KIND_ELVIS_EXPR => infer_elvis_type(node, bytes, deps, uri, depth, TypeTextForm::BareName),
         _ => None,
@@ -174,33 +191,28 @@ fn infer_elvis_type(
     uri: &Url,
     depth: usize,
     form: TypeTextForm,
-) -> Option<(String, Url)> {
+) -> Option<ResolvedType> {
     let mut cursor = node.walk();
     let mut operands = node.named_children(&mut cursor);
     let left = operands.next()?;
     let right = operands.last()?;
-    let (left_written, left_uri) = infer_initializer_type(left, bytes, deps, uri, depth + 1)?;
-    let non_null_left = left_written.strip_nullable();
+    let non_null_left = infer_initializer_type(left, bytes, deps, uri, depth + 1)?.without_null();
+    let (left_written, left_uri) = with_origin(&non_null_left, uri);
     let right_agrees = is_nothing_typed(right, bytes, deps, uri)
         || (reports_its_nullability(right, bytes, deps, uri, depth + 1)
-            && infer_initializer_type(right, bytes, deps, uri, depth + 1).is_some_and(
-                |(right_written, right_uri)| {
-                    let same_scope = left_uri == right_uri;
-                    right_written == non_null_left
-                        && (same_scope
-                            || deps.same_type_in_scopes(non_null_left, &left_uri, &right_uri))
-                },
-            ));
+            && infer_initializer_type(right, bytes, deps, uri, depth + 1).is_some_and(|right| {
+                let (right_written, right_uri) = with_origin(&right, uri);
+                right_written == left_written
+                    && (left_uri == right_uri
+                        || deps.same_type_in_scopes(&left_written, &left_uri, &right_uri))
+            }));
     if !right_agrees {
         return None;
     }
     match form {
-        TypeTextForm::AsWritten => Some((non_null_left.to_owned(), left_uri)),
-        TypeTextForm::BareName => {
-            let (left_type, left_uri) =
-                infer_expr_type_at_depth(left, bytes, deps, uri, depth + 1)?;
-            Some((left_type.strip_nullable().to_owned(), left_uri))
-        }
+        TypeTextForm::AsWritten => Some(non_null_left),
+        TypeTextForm::BareName => infer_expr_type_at_depth(left, bytes, deps, uri, depth + 1)
+            .map(|left_type| left_type.without_null()),
     }
 }
 
@@ -224,7 +236,10 @@ fn reports_its_nullability(
     match expression.kind() {
         KIND_SIMPLE_IDENT => binding_reports_its_nullability(expression, bytes, deps, uri, depth),
         KIND_ELVIS_EXPR | KIND_PARENTHESIZED_EXPR => true,
-        KIND_STRING_LITERAL
+        KIND_INTEGER_LITERAL
+        | KIND_LONG_LITERAL
+        | KIND_REAL_LITERAL
+        | KIND_STRING_LITERAL
         | KIND_MULTILINE_STRING_LITERAL
         | KIND_BOOLEAN_LITERAL
         | KIND_CHARACTER_LITERAL => true,
@@ -303,12 +318,12 @@ fn is_nothing_typed(expression: Node<'_>, bytes: &[u8], deps: &impl InferDeps, u
 // ─── private helpers ──────────────────────────────────────────────────────────
 
 /// `3.14f` / `3.14F` → `Float`; `3.14` → `Double`.
-fn infer_real_literal(node: Node<'_>, bytes: &[u8]) -> Option<String> {
+fn infer_real_literal(node: Node<'_>, bytes: &[u8]) -> Option<&'static str> {
     let text = node.utf8_text(bytes).ok()?;
     if text.ends_with('f') || text.ends_with('F') {
-        Some("Float".to_owned())
+        Some("Float")
     } else {
-        Some("Double".to_owned())
+        Some("Double")
     }
 }
 
@@ -319,8 +334,8 @@ fn infer_call_expr_type(
     bytes: &[u8],
     deps: &impl InferDeps,
     uri: &Url,
-) -> Option<(String, Url)> {
-    super::chain::resolve_call_expr_type_with_origin(node, bytes, deps, uri)
+) -> Option<ResolvedType> {
+    super::chain::resolve_call_expr_type_with_origin(node, bytes, deps, uri).map(lower_with_origin)
 }
 
 /// Resolve the type of a `simple_identifier` or `type_identifier`.
@@ -338,7 +353,7 @@ fn infer_ident_type(
     deps: &impl InferDeps,
     uri: &Url,
     depth: usize,
-) -> Option<(String, Url)> {
+) -> Option<ResolvedType> {
     infer_ident_type_in_form(node, bytes, deps, uri, depth, TypeTextForm::BareName)
 }
 
@@ -360,7 +375,7 @@ fn infer_ident_type_in_form(
     uri: &Url,
     depth: usize,
     form: TypeTextForm,
-) -> Option<(String, Url)> {
+) -> Option<ResolvedType> {
     let name = node.utf8_text_owned(bytes)?;
     let start = node.start_position();
     let col = crate::text_utils::ts_byte_col_to_utf16(bytes, &[], start.row, start.column);
@@ -376,28 +391,24 @@ fn infer_ident_type_in_form(
     );
     if !binding_states_its_own_type {
         if let Some(inferred) = deps.find_contextual_type(&name, uri, start.row, col) {
-            return Some((inferred, uri.clone()));
+            return Some(lower(&inferred, uri));
         }
     }
     let declared = match infer_binding_type(binding, bytes, deps, uri, depth) {
-        BindingType::Typed {
-            type_text,
-            declaring_uri,
-        } => Some((type_text, declaring_uri)),
+        BindingType::Typed(resolved) => Some(resolved),
         BindingType::LocalUnknown => return None,
         BindingType::NotLocal => deps
             .find_var_type(&name, uri)
-            .map(|type_text| (type_text, uri.clone())),
+            .map(|type_text| lower(&type_text, uri)),
     };
-    if let Some((type_text, declaring_uri)) = declared {
-        let type_text = match form {
-            TypeTextForm::BareName => type_text.bare_type_name()?,
-            TypeTextForm::AsWritten => type_text,
+    if let Some(declared) = declared {
+        return match form {
+            TypeTextForm::BareName => declared.bare(),
+            TypeTextForm::AsWritten => Some(declared),
         };
-        return Some((type_text, declaring_uri));
     }
     if name.starts_with_uppercase() && deps.has_type_definition(&name) {
-        return Some((name, uri.clone()));
+        return Some(ResolvedType::named(&name, uri));
     }
     None
 }
@@ -405,11 +416,8 @@ fn infer_ident_type_in_form(
 /// What the declaration binding a name at one point says about its type.
 pub(crate) enum BindingType {
     /// The binding's type as written or inferred, with its `?` and type
-    /// arguments, and the file it was written in.
-    Typed {
-        type_text: String,
-        declaring_uri: Url,
-    },
+    /// arguments.
+    Typed(ResolvedType),
     /// A local binds the name here, but its type is not written down (a
     /// lambda parameter, `for` variable, destructuring) or is an initializer
     /// this engine cannot type. A by-name lookup would find some *other*
@@ -448,9 +456,13 @@ fn infer_binding_type(
         }
         | LocalBinding::Narrowed {
             narrowed_type: written_type,
-        } => written_type
-            .utf8_text_owned(bytes)
-            .map(|type_text| (type_text, uri.clone())),
+        } => {
+            let scope = TypeScope {
+                file: uri,
+                type_parameters: &[],
+            };
+            Some(ResolvedType::from_syntax(written_type, bytes, &scope))
+        }
         LocalBinding::Initialized { initializer } => {
             infer_initializer_type(initializer, bytes, deps, uri, depth + 1)
         }
@@ -469,19 +481,13 @@ fn infer_binding_type(
                     infer_iterated_element_type(iterable, bytes, deps, uri, depth + 1)
                 }
             };
-            whole_type.and_then(|(whole_type, whole_uri)| {
-                destructured_component_type(&whole_type, component)
-                    .map(|component_type| (component_type, whole_uri))
-            })
+            whole_type.and_then(|whole_type| destructured_component_type(&whole_type, component))
         }
         LocalBinding::Untyped => None,
         LocalBinding::NotLocal => return BindingType::NotLocal,
     };
-    match typed {
-        Some((type_text, declaring_uri)) => BindingType::Typed {
-            type_text,
-            declaring_uri,
-        },
+    match typed.filter(|resolved| !matches!(resolved.head(), TypeHead::Unknown)) {
+        Some(resolved) => BindingType::Typed(resolved),
         None => BindingType::LocalUnknown,
     }
 }
@@ -493,9 +499,9 @@ fn infer_iterated_element_type(
     deps: &impl InferDeps,
     uri: &Url,
     depth: usize,
-) -> Option<(String, Url)> {
-    let (iterable_type, iterable_uri) = infer_initializer_type(iterable, bytes, deps, uri, depth)?;
-    iterated_element_type(&iterable_type).map(|element_type| (element_type, iterable_uri))
+) -> Option<ResolvedType> {
+    let iterable_type = infer_initializer_type(iterable, bytes, deps, uri, depth)?;
+    iterated_element_type(&iterable_type)
 }
 
 /// The type of the `component`-th (0-based) `componentN()` of `whole_type`,
@@ -503,9 +509,12 @@ fn infer_iterated_element_type(
 /// `Triple` and `Map.Entry`. Unknown for anything else, including data
 /// classes (their components are primary-constructor properties, which
 /// this engine does not read).
-fn destructured_component_type(whole_type: &str, component: usize) -> Option<String> {
-    let holder = whole_type.bare_type_name()?;
-    let arity = match holder.as_str() {
+fn destructured_component_type(
+    whole_type: &ResolvedType,
+    component: usize,
+) -> Option<ResolvedType> {
+    let holder = whole_type.bare()?.to_string();
+    let arity = match without_collections_package(&holder) {
         "Map.Entry" | "MutableMap.MutableEntry" => 2,
         _ => match holder.last_segment() {
             "Pair" => 2,
@@ -513,24 +522,23 @@ fn destructured_component_type(whole_type: &str, component: usize) -> Option<Str
             _ => return None,
         },
     };
-    let arguments = split_top_level_commas(type_args_inner(whole_type)?);
-    if arguments.len() != arity {
+    if whole_type.arguments().len() != arity {
         return None;
     }
-    let written_argument = arguments.get(component)?.trim();
-    let reads_as_unknown = written_argument == "*" || written_argument.starts_with("in ");
-    if reads_as_unknown {
-        return None;
-    }
-    let argument = written_argument.strip_variance();
-    (!argument.is_empty()).then(|| argument.to_owned())
+    whole_type.read_argument(component)
+}
+
+fn without_collections_package(type_path: &str) -> &str {
+    type_path
+        .strip_prefix("kotlin.collections.")
+        .unwrap_or(type_path)
 }
 
 /// The element a `for` loop reads from an iterable of type `iterable_type`:
 /// a range's or primitive array's scalar, a map's `Map.Entry<K, V>`, or a
 /// collection's type argument. Unknown for anything else.
-fn iterated_element_type(iterable_type: &str) -> Option<String> {
-    let holder = iterable_type.bare_type_name()?;
+fn iterated_element_type(iterable_type: &ResolvedType) -> Option<ResolvedType> {
+    let holder = iterable_type.bare()?.to_string();
     let scalar = match holder.last_segment() {
         "IntRange" | "IntProgression" | "IntArray" => Some("Int"),
         "LongRange" | "LongProgression" | "LongArray" => Some("Long"),
@@ -543,28 +551,25 @@ fn iterated_element_type(iterable_type: &str) -> Option<String> {
         _ => None,
     };
     if let Some(scalar) = scalar {
-        return Some(scalar.to_owned());
+        let written_in = iterable_type.written_in()?;
+        return Some(ResolvedType::named(scalar, written_in));
     }
     let is_map = matches!(
         holder.last_segment(),
         "Map" | "MutableMap" | "HashMap" | "LinkedHashMap" | "ImmutableMap" | "PersistentMap"
     );
     if is_map {
-        let key_and_value = type_args_inner(iterable_type)?;
-        return Some(format!("Map.Entry<{key_and_value}>"));
+        return iterable_type.with_path("Map.Entry");
     }
     if !crate::detail_text::is_collection_constructor(&holder) {
         return None;
     }
     // The loop variable keeps the argument as written, qualification and `?`
-    // included, without a `out` projection.
-    let written_arguments = split_top_level_commas(type_args_inner(iterable_type)?);
-    let written_element = written_arguments.first()?.trim();
-    let reads_as_unknown = written_element == "*" || written_element.starts_with("in ");
-    let element = written_element.strip_variance();
-    let element_path = element.dotted_ident_prefix();
-    let names_a_type = element_path.last_segment().starts_with_uppercase();
-    (!reads_as_unknown && names_a_type).then(|| element.to_owned())
+    // included, without an `out` projection.
+    let element = iterable_type.read_argument(0)?;
+    let names_a_type =
+        element.function().is_some() || element.type_path().last_segment().starts_with_uppercase();
+    names_a_type.then_some(element)
 }
 
 /// How a `by <delegate>` expression determines the value its local reads as.
@@ -674,7 +679,7 @@ fn infer_delegated_value_type(
     deps: &impl InferDeps,
     uri: &Url,
     depth: usize,
-) -> Option<(String, Url)> {
+) -> Option<ResolvedType> {
     if depth >= crate::util::MAX_CST_DESCENT_DEPTH {
         crate::util::report_cst_depth_exceeded!("infer_delegated_value_type", delegate);
         return None;
@@ -690,7 +695,7 @@ fn infer_delegated_value_type(
             // parameter of the enclosing function, say) is unknown.
             return deps
                 .names_type_in_scope(&explicit, uri)
-                .then(|| (explicit, uri.clone()));
+                .then(|| lower(&explicit, uri));
         }
     }
     match shape {
@@ -725,15 +730,16 @@ fn infer_get_value_type(
     deps: &impl InferDeps,
     uri: &Url,
     depth: usize,
-) -> Option<(String, Url)> {
-    let (delegate_type, delegate_uri) = infer_initializer_type(delegate, bytes, deps, uri, depth)?;
-    let holder = delegate_type.bare_type_name()?;
-    let (value_type, written_in) =
-        member_get_value_type(&holder, &delegate_type, deps, &delegate_uri)
-            .or_else(|| extension_get_value_type(&holder, &delegate_type, deps, uri))?;
-    let names_the_same_type = deps.names_type_in_scope(&value_type, uri)
-        && deps.same_type_in_scopes(&value_type, &written_in, uri);
-    names_the_same_type.then(|| (value_type, uri.clone()))
+) -> Option<ResolvedType> {
+    let delegate_type = infer_initializer_type(delegate, bytes, deps, uri, depth)?;
+    let holder = delegate_type.bare()?.to_string();
+    let (delegate_text, delegate_uri) = with_origin(&delegate_type, uri);
+    let value_type = member_get_value_type(&holder, &delegate_text, deps, &delegate_uri)
+        .or_else(|| extension_get_value_type(&holder, &delegate_text, deps, uri))?;
+    let (value_text, written_in) = with_origin(&value_type, uri);
+    let names_the_same_type = deps.names_type_in_scope(&value_text, uri)
+        && deps.same_type_in_scopes(&value_text, &written_in, uri);
+    names_the_same_type.then(|| lower(&value_text, uri))
 }
 
 /// The `getValue` member of the delegate type, with the `?` its declaration
@@ -744,24 +750,16 @@ fn member_get_value_type(
     delegate_type: &str,
     deps: &impl InferDeps,
     delegate_uri: &Url,
-) -> Option<(String, Url)> {
+) -> Option<ResolvedType> {
     let (value_type, written_in) =
         resolve_method_return_type_on(holder, delegate_type, "getValue", deps, delegate_uri)?;
     let nullability =
         deps.find_method_return_nullability_for_type(holder, "getValue", delegate_uri);
-    let value_type = match nullability {
-        ReturnNullability::NonNull => value_type,
-        ReturnNullability::Nullable => with_nullable_marker(value_type),
-        ReturnNullability::Unknown => return None,
-    };
-    Some((value_type, written_in))
-}
-
-fn with_nullable_marker(type_text: String) -> String {
-    if type_text.ends_with('?') {
-        type_text
-    } else {
-        format!("{type_text}?")
+    let value_type = lower(&value_type, &written_in);
+    match nullability {
+        ReturnNullability::NonNull => Some(value_type),
+        ReturnNullability::Nullable => Some(value_type.nullable()),
+        ReturnNullability::Unknown => None,
     }
 }
 
@@ -779,7 +777,7 @@ fn extension_get_value_type(
     delegate_type: &str,
     deps: &impl InferDeps,
     uri: &Url,
-) -> Option<(String, Url)> {
+) -> Option<ResolvedType> {
     let get_value_call = ReceiverCall {
         receiver_type: delegate_type,
         shape: CallShape {
@@ -810,11 +808,11 @@ fn extension_get_value_type(
         extension.declared_in
     };
     let value_type = crate::indexer::apply_type_subst(&extension.return_type, &substitution);
-    let value_type = match extension.return_nullability {
-        ReturnNullability::Nullable => with_nullable_marker(value_type),
+    let value_type = lower(&value_type, &written_in);
+    Some(match extension.return_nullability {
+        ReturnNullability::Nullable => value_type.nullable(),
         ReturnNullability::NonNull | ReturnNullability::Unknown => value_type,
-    };
-    Some((value_type, written_in))
+    })
 }
 
 /// The type of `expression` as written, type arguments and `?` kept — what a
@@ -827,6 +825,7 @@ pub(super) fn infer_expr_type_as_written(
     uri: &Url,
 ) -> Option<(String, Url)> {
     infer_initializer_type(expression, bytes, deps, uri, 0)
+        .map(|resolved| with_origin(&resolved, uri))
 }
 
 /// The type of a local's initializer, keeping `?` and type arguments where
@@ -837,7 +836,7 @@ fn infer_initializer_type(
     deps: &impl InferDeps,
     uri: &Url,
     depth: usize,
-) -> Option<(String, Url)> {
+) -> Option<ResolvedType> {
     if depth >= crate::util::MAX_CST_DESCENT_DEPTH {
         crate::util::report_cst_depth_exceeded!("infer_initializer_type", initializer);
         return None;
@@ -876,7 +875,7 @@ fn infer_this_expr_type(
     bytes: &[u8],
     deps: &impl InferDeps,
     uri: &Url,
-) -> Option<String> {
+) -> Option<ResolvedType> {
     // A labelled `this@Outer` names an outer receiver, not the innermost one.
     let is_unlabelled = node.utf8_text(bytes) == Ok("this");
     if !is_unlabelled {
@@ -885,6 +884,7 @@ fn infer_this_expr_type(
     let start = node.start_position();
     let col = crate::text_utils::ts_byte_col_to_utf16(bytes, &[], start.row, start.column);
     deps.find_contextual_type("this", uri, start.row, col)
+        .map(|type_text| lower(&type_text, uri))
 }
 
 /// Resolve the type of a `navigation_expression` node (e.g. `obj.field`).
@@ -900,16 +900,16 @@ fn infer_navigation_expr_type(
     deps: &impl InferDeps,
     uri: &Url,
     depth: usize,
-) -> Option<(String, Url)> {
-    let (member_type, member_uri) = infer_member_access_type(node, bytes, deps, uri, depth)?;
+) -> Option<ResolvedType> {
+    let member_type = infer_member_access_type(node, bytes, deps, uri, depth)?;
     let reads_through_safe_call = node
         .first_child_of_kind(KIND_NAV_SUFFIX)
         .and_then(|suffix| suffix.child(0))
         .is_some_and(|operator| operator.kind() == KIND_KW_SAFE_CALL);
-    if reads_through_safe_call && !is_nullable_value(&member_type) {
-        return Some((as_nullable_type(&member_type), member_uri));
+    if reads_through_safe_call {
+        return Some(member_type.nullable());
     }
-    Some((member_type, member_uri))
+    Some(member_type)
 }
 
 /// The declared type of the member a `navigation_expression` reads or calls.
@@ -919,13 +919,13 @@ fn infer_member_access_type(
     deps: &impl InferDeps,
     uri: &Url,
     depth: usize,
-) -> Option<(String, Url)> {
+) -> Option<ResolvedType> {
     let receiver = nav_receiver_node(node)?;
     let member = nav_member_ident(node)?.utf8_text_owned(bytes)?;
     // As written: a receiver's type arguments substitute the member's type
     // (`store.currentState` on `Store<State>` is `State`).
-    let (receiver_type, receiver_uri) =
-        infer_initializer_type(receiver, bytes, deps, uri, depth + 1)?;
+    let receiver = infer_initializer_type(receiver, bytes, deps, uri, depth + 1)?;
+    let (receiver_type, receiver_uri) = with_origin(&receiver, uri);
 
     // The type's own (possibly nested/qualified) name: no type arguments, no `?`.
     let lookup_name = receiver_type.dotted_ident_prefix();
@@ -947,10 +947,11 @@ fn infer_member_access_type(
         .map(|(substituted, _)| substituted)
         .or_else(|| deps.find_fun_return_type_reachable(&member, uri))
         .or_else(|| deps.find_fun_return_type(&member, uri))?;
-        return Some((type_name, receiver_uri));
+        return Some(lower(&type_name, &receiver_uri));
     }
 
     resolve_field_type_on(&lookup_name, &receiver_type, &member, deps, &receiver_uri)
+        .map(lower_with_origin)
 }
 
 // ─── navigation tree-walking helpers ─────────────────────────────────────────
@@ -1004,11 +1005,11 @@ fn nav_is_call_callee(node: Node<'_>) -> bool {
 
 /// `!expr` → `Boolean`; other prefix operators (`-`, `+`) are arithmetic and
 /// not inferable without knowing the operand type.
-fn infer_prefix_expr_type(node: Node<'_>, bytes: &[u8]) -> Option<String> {
+fn infer_prefix_expr_type(node: Node<'_>, bytes: &[u8]) -> Option<&'static str> {
     let op = node.child(0)?;
     let text = op.utf8_text(bytes).ok()?;
     if text == "!" {
-        Some("Boolean".to_owned())
+        Some("Boolean")
     } else {
         None
     }
@@ -1024,59 +1025,23 @@ fn infer_prefix_expr_type(node: Node<'_>, bytes: &[u8]) -> Option<String> {
 /// itself (`"as"` or `"as?"`) is an unnamed token among the direct children,
 /// found by its own text rather than a fixed index since the base
 /// expression's own child count can vary.
-fn infer_as_expr_type(node: Node<'_>, bytes: &[u8]) -> Option<String> {
+fn infer_as_expr_type(node: Node<'_>, bytes: &[u8], uri: &Url) -> Option<ResolvedType> {
     let count = node.named_child_count() as u32;
     let type_node = node.named_child(count.checked_sub(1)?)?;
-    let type_text = type_node.utf8_text_owned(bytes)?;
+    let scope = TypeScope {
+        file: uri,
+        type_parameters: &[],
+    };
+    let target = ResolvedType::from_syntax(type_node, bytes, &scope);
 
     let is_safe_cast = (0..node.child_count() as u32)
         .filter_map(|i| node.child(i))
         .any(|child| child.utf8_text(bytes) == Ok("as?"));
-    if !is_safe_cast || is_nullable_value(&type_text) {
-        return Some(type_text);
-    }
-    Some(as_nullable_type(&type_text))
-}
-
-/// Whether a value of `type_text` can be null. A bare function type ends with
-/// its return type, so `(Int) -> String?` is a non-null function whose
-/// result is nullable; only `((Int) -> String)?` is a nullable function value.
-fn is_nullable_value(type_text: &str) -> bool {
-    type_text.is_nullable() && !is_bare_function_type(type_text)
-}
-
-/// `(Int) -> String?`: a parenthesized parameter list, then `->`. A wrapped
-/// `((Int) -> String)?` is not: its first group closes only at the end.
-fn is_bare_function_type(type_text: &str) -> bool {
-    if !type_text.starts_with('(') {
-        return false;
-    }
-    let mut depth = 0usize;
-    for (index, char) in type_text.char_indices() {
-        match char {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return type_text[index + 1..].trim_start().starts_with("->");
-                }
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-/// `type_text` made nullable. A bare function type is parenthesized first:
-/// `(String) -> Int` becomes `((String) -> Int)?` (a nullable function
-/// value), not `(String) -> Int?` (a nullable return). A function type is the
-/// only type shape that starts with `(`.
-fn as_nullable_type(type_text: &str) -> String {
-    if type_text.starts_with('(') {
-        format!("({type_text})?")
+    Some(if is_safe_cast {
+        target.nullable()
     } else {
-        format!("{type_text}?")
-    }
+        target
+    })
 }
 
 /// For `if (cond) <then> else <else>`: emit a type hint only when both
@@ -1088,7 +1053,7 @@ fn infer_if_expr_type<D: InferDeps>(
     deps: &D,
     uri: &Url,
     depth: usize,
-) -> Option<String> {
+) -> Option<ResolvedType> {
     node.first_child_of_kind(KIND_ELSE)?;
 
     let mut bodies = node
@@ -1096,9 +1061,9 @@ fn infer_if_expr_type<D: InferDeps>(
         .into_iter();
     let then_expr = bodies.next()?.child(0)?;
     let else_expr = bodies.next()?.child(0)?;
-    let then_type = infer_expr_type_at_depth(then_expr, bytes, deps, uri, depth + 1)?.0;
-    let else_type = infer_expr_type_at_depth(else_expr, bytes, deps, uri, depth + 1)?.0;
-    (then_type == else_type).then_some(then_type)
+    let then_type = infer_expr_type_at_depth(then_expr, bytes, deps, uri, depth + 1)?.to_string();
+    let else_type = infer_expr_type_at_depth(else_expr, bytes, deps, uri, depth + 1)?.to_string();
+    (then_type == else_type).then(|| lower(&then_type, uri))
 }
 
 /// `a..b` or `a..<b`: infer `IntRange` only when both operands are integer
@@ -1109,16 +1074,16 @@ fn infer_range_expr_type<D: InferDeps>(
     deps: &D,
     uri: &Url,
     depth: usize,
-) -> Option<String> {
+) -> Option<&'static str> {
     let lhs = node.child(0)?;
     let rhs_idx = (node.child_count() as u32).checked_sub(1)?;
     let rhs = node.child(rhs_idx)?;
-    let lhs_ty = infer_expr_type_at_depth(lhs, bytes, deps, uri, depth + 1)?.0;
-    let rhs_ty = infer_expr_type_at_depth(rhs, bytes, deps, uri, depth + 1)?.0;
+    let lhs_ty = infer_expr_type_at_depth(lhs, bytes, deps, uri, depth + 1)?.to_string();
+    let rhs_ty = infer_expr_type_at_depth(rhs, bytes, deps, uri, depth + 1)?.to_string();
     match (lhs_ty.as_str(), rhs_ty.as_str()) {
-        ("Int", "Int") => Some("IntRange".to_owned()),
-        ("Long", "Long") | ("Int", "Long") | ("Long", "Int") => Some("LongRange".to_owned()),
-        ("Char", "Char") => Some("CharRange".to_owned()),
+        ("Int", "Int") => Some("IntRange"),
+        ("Long", "Long") | ("Int", "Long") | ("Long", "Int") => Some("LongRange"),
+        ("Char", "Char") => Some("CharRange"),
         _ => None,
     }
 }
@@ -1132,9 +1097,10 @@ fn infer_parenthesized_expr_type<D: InferDeps>(
     deps: &D,
     uri: &Url,
     depth: usize,
-) -> Option<String> {
+) -> Option<ResolvedType> {
     let inner = node.named_child(0)?;
-    infer_expr_type_at_depth(inner, bytes, deps, uri, depth + 1).map(|(type_name, _)| type_name)
+    infer_expr_type_at_depth(inner, bytes, deps, uri, depth + 1)
+        .map(|resolved| lower(&resolved.to_string(), uri))
 }
 
 /// Numeric rank for Kotlin's arithmetic operand-promotion, highest wins
@@ -1174,11 +1140,11 @@ fn infer_arithmetic_expr_type<D: InferDeps>(
     let lhs = node.child(0)?;
     let op = node.child(1)?.utf8_text(bytes).ok()?;
     let rhs = node.child(2)?;
-    let lhs_ty = infer_expr_type_at_depth(lhs, bytes, deps, uri, depth + 1)?.0;
+    let lhs_ty = infer_expr_type_at_depth(lhs, bytes, deps, uri, depth + 1)?.to_string();
     if op == "+" && lhs_ty == "String" {
         return Some("String".to_owned());
     }
-    let rhs_ty = infer_expr_type_at_depth(rhs, bytes, deps, uri, depth + 1)?.0;
+    let rhs_ty = infer_expr_type_at_depth(rhs, bytes, deps, uri, depth + 1)?.to_string();
     let lhs_rank = numeric_rank(&lhs_ty)?;
     let rhs_rank = numeric_rank(&rhs_ty)?;
     // Kotlin has no same-rank arithmetic overload for `Byte`/`Short`: unlike

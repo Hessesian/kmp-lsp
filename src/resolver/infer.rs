@@ -204,10 +204,10 @@ pub(crate) fn infer_field_chain_type(
             None => ChainRootBinding::NoSyntaxTree,
         };
         let (declared_type, anchor_uri) = match root_binding {
-            ChainRootBinding::Scoped(BindingType::Typed {
-                type_text,
-                declaring_uri,
-            }) => (type_text.bare_type_name()?, declaring_uri),
+            ChainRootBinding::Scoped(BindingType::Typed(resolved)) => (
+                resolved.bare()?.to_string(),
+                resolved.declaring_uri_or(uri).clone(),
+            ),
             ChainRootBinding::Scoped(BindingType::LocalUnknown) => {
                 smart_cast_narrowed_type(indexer, root, uri, line, None)
                     .map(|type_name| (type_name, uri.clone()))?

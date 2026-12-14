@@ -231,6 +231,25 @@ impl ResolvedType {
         }
     }
 
+    /// The file the written name came from; a function type's is its return's.
+    pub(crate) fn written_in(&self) -> Option<&Url> {
+        match &self.head {
+            TypeHead::Unresolved { scope, .. } => Some(scope),
+            TypeHead::Function(function) => function.returns.written_in(),
+            TypeHead::TypeParameter(_) | TypeHead::Unknown => None,
+        }
+    }
+
+    /// The same arguments under another name, written where this type was:
+    /// a map's `Map.Entry<K, V>`. `None` without arguments.
+    pub(crate) fn with_path(&self, path: &str) -> Option<ResolvedType> {
+        let written_in = self.written_in()?;
+        (!self.arguments.is_empty()).then(|| ResolvedType {
+            arguments: self.arguments.clone(),
+            ..Self::named(path, written_in)
+        })
+    }
+
     /// S1 bridge, deleted in S5: the type as text.
     pub(crate) fn as_type_str(&self) -> String {
         self.to_string()
@@ -244,10 +263,7 @@ impl ResolvedType {
     /// S1 bridge, deleted in S5: the file whose imports and package resolve
     /// the written name, which is not the call site for an inferred receiver.
     pub(crate) fn declaring_uri_or<'a>(&'a self, fallback: &'a Url) -> &'a Url {
-        match &self.head {
-            TypeHead::Unresolved { scope, .. } => scope,
-            _ => fallback,
-        }
+        self.written_in().unwrap_or(fallback)
     }
 
     /// S1 bridge, deleted in S5: [`Self::declaring_uri_or`], except that a

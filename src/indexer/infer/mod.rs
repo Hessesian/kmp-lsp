@@ -81,6 +81,10 @@ pub(crate) mod type_subst;
 #[path = "mod_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "kotlin_type_regression_tests.rs"]
+mod kotlin_type_regression_tests;
+
 // ─── catalogue types ──────────────────────────────────────────────────────────
 
 use tower_lsp::lsp_types::Url;
@@ -89,8 +93,7 @@ use tree_sitter::Node;
 use crate::indexer::live_tree::LiveDoc;
 
 use self::deps::InferDeps;
-use self::kotlin_type::TypeScope;
-pub(crate) use self::kotlin_type::{ResolvedType, TypeHead};
+pub(crate) use self::kotlin_type::ResolvedType;
 
 /// Outcome of resolving something to `T`. Reused across the catalogue so an
 /// agent learns the three outcomes once and reads them off every signature.
@@ -161,24 +164,13 @@ impl<'a, D: InferDeps> CstQuery<'a, D> {
     /// boolean operators, `if` expressions, and `this`.  Returns
     /// `Resolution::Unresolved` for compound forms not yet handled.
     pub(crate) fn expr_type(&self) -> Resolution<ResolvedType> {
-        match crate::indexer::infer::expr_type::infer_expr_type_with_origin(
+        match crate::indexer::infer::expr_type::infer_expr_type_resolved(
             self.node,
             &self.doc.bytes,
             self.deps,
             self.uri,
         ) {
-            Some((raw, declaring_uri)) => {
-                let scope = TypeScope {
-                    file: &declaring_uri,
-                    type_parameters: &[],
-                };
-                let lowered = ResolvedType::from_declaration_text(&raw, &scope);
-                if matches!(lowered.head(), TypeHead::Unknown) {
-                    Resolution::Unresolved
-                } else {
-                    Resolution::Resolved(lowered)
-                }
-            }
+            Some(resolved) => Resolution::Resolved(resolved),
             None => Resolution::Unresolved,
         }
     }
