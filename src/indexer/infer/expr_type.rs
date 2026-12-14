@@ -53,7 +53,7 @@ use super::deps::{CallShape, InferDeps, ReceiverCall};
 use super::lambda::LAMBDA_RESULT_FNS;
 use super::type_subst::build_ext_fn_type_subst;
 use crate::detail_text::ReturnNullability;
-use crate::kotlin_type::{ResolvedType, TypeHead, TypeScope};
+use crate::kotlin_type::{ResolvedType, TypeEquality, TypeHead, TypeScope};
 
 // ─── public API ───────────────────────────────────────────────────────────────
 
@@ -710,9 +710,8 @@ fn infer_delegated_value_type(
         if let Some(explicit) = explicit_value_type(delegate, bytes) {
             // Written at the call site, so resolved there; unresolved (a type
             // parameter of the enclosing function, say) is unknown.
-            return deps
-                .names_type_in_scope(&explicit, uri)
-                .then(|| lower(&explicit, uri));
+            let explicit = lower(&explicit, uri);
+            return is_class(&identified(&explicit, deps)).then_some(explicit);
         }
     }
     match shape {
@@ -735,12 +734,11 @@ fn infer_delegated_value_type(
 /// or an extension such as Compose's `State<T>.getValue`), its type
 /// arguments substituted.
 ///
-/// The value type is usually one of the delegate type's type arguments, and
-/// this engine tracks only where a type's head was written, not its
-/// arguments (`State<State>`'s argument can come from a view model's
-/// supertype list two files away). So the name must name the same type from
-/// the file it was written in as from the file the delegate is used in,
-/// which is also where it is then looked up; otherwise the value is unknown.
+/// A non-generic delegate substitutes nothing, so the type stays written
+/// where the getter wrote it. A generic one's value is usually a type
+/// argument, and substitution is still text: the argument's own file is lost.
+/// Its name must then name a class in the caller's file, which is where it is
+/// looked up, and not a different one where the getter wrote it.
 fn infer_get_value_type(
     delegate: Node<'_>,
     bytes: &[u8],
@@ -753,10 +751,19 @@ fn infer_get_value_type(
     let (delegate_text, delegate_uri) = with_origin(&delegate_type, uri);
     let value_type = member_get_value_type(&holder, &delegate_text, deps, &delegate_uri)
         .or_else(|| extension_get_value_type(&holder, &delegate_text, deps, uri))?;
+    let substitutes_nothing = delegate_type.arguments().is_empty();
+    if substitutes_nothing && is_class(&identified(&value_type, deps)) {
+        return Some(value_type);
+    }
     let (value_text, written_in) = with_origin(&value_type, uri);
-    let names_the_same_type = deps.names_type_in_scope(&value_text, uri)
-        && deps.same_type_in_scopes(&value_text, &written_in, uri);
-    names_the_same_type.then(|| value_type.written_at(uri))
+    let in_caller = identified(&lower(&value_text, uri), deps);
+    let from_getter = identified(&lower(&value_text, &written_in), deps);
+    let agrees = from_getter.same_type(&in_caller) != TypeEquality::Different;
+    (is_class(&in_caller) && agrees).then(|| lower(&value_text, uri))
+}
+
+fn is_class(resolved: &ResolvedType) -> bool {
+    matches!(resolved.head(), TypeHead::Class { .. })
 }
 
 /// The `getValue` member of the delegate type, with the `?` its declaration
@@ -1122,7 +1129,6 @@ fn infer_parenthesized_expr_type<D: InferDeps>(
 ) -> Option<ResolvedType> {
     let inner = node.named_child(0)?;
     infer_expr_type_at_depth(inner, bytes, deps, uri, depth + 1)
-        .map(|resolved| resolved.written_at(uri))
 }
 
 /// Numeric rank for Kotlin's arithmetic operand-promotion, highest wins

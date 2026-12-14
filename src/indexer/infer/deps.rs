@@ -407,34 +407,12 @@ pub(crate) trait InferDeps {
         false
     }
 
-    /// Whether the type `type_text` names resolves to a real type from
-    /// `uri`'s own declarations, package and imports, or is a Kotlin
-    /// built-in. A type parameter, or a name declared only somewhere `uri`
-    /// cannot see, does not — unlike [`Self::has_type_definition`], which
-    /// matches any same-named type anywhere.
-    ///
-    /// The default implementation returns `false`; overridden by `Indexer`.
-    fn names_type_in_scope(&self, _type_text: &str, _uri: &Url) -> bool {
-        false
-    }
-
     /// The class `written` names from `scope`'s declarations, package and
     /// imports, or the Kotlin built-in of that name.
     ///
     /// The default implementation returns `None`; overridden by `Indexer`.
     fn class_identity(&self, _written: &str, _scope: &Url) -> Option<ClassIdentity> {
         None
-    }
-
-    /// Whether `type_text`, written in `first_uri` and in `second_uri`, names
-    /// the same type — every class it mentions (type arguments included)
-    /// resolves to the same declaration from both files, or is a Kotlin
-    /// built-in. A type parameter, or a name neither file resolves, is not
-    /// the same type.
-    ///
-    /// The default implementation returns `false`; overridden by `Indexer`.
-    fn same_type_in_scopes(&self, _type_text: &str, _first_uri: &Url, _second_uri: &Url) -> bool {
-        false
     }
 
     /// The type parameters of the member — declared on the receiver's class

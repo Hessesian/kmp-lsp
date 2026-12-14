@@ -16,6 +16,23 @@ struct Fixture {
 }
 
 impl Fixture {
+    /// The file the local's type name was written in.
+    fn local_origin(&self, name: &str, occurrence: usize) -> Option<String> {
+        let identifier = self.identifier(name, occurrence);
+        match crate::indexer::infer_local_type_at(
+            name,
+            identifier,
+            &self.document.bytes,
+            &self.indexer,
+            &self.uri,
+        ) {
+            crate::indexer::BindingType::Typed(resolved) => {
+                resolved.written_in().map(|file| file.path().to_owned())
+            }
+            _ => None,
+        }
+    }
+
     /// `source` as the open file, with `others` indexed beside it.
     fn beside(others: &[(&str, &str)], source: &str) -> Fixture {
         let fixture = Fixture::new(source);
@@ -431,4 +448,33 @@ fn elvis_of_two_nullable_sides_is_nullable() {
             Some("Apple?")
         );
     }
+}
+
+const DELEGATING_CALLER: &str = "package app\nimport lib.make\nimport lib.getValue\nclass Apple\n\
+    fun use() {\n    val item by make()\n    item\n}\n";
+
+/// Copilot #338·6084
+#[test]
+fn member_delegate_return_keeps_its_declaring_package() {
+    let library = "package lib\nclass Apple\n\
+        class Delegate { operator fun getValue(thisRef: Any?, property: Any?): Apple = TODO() }\n\
+        fun make(): Delegate = TODO()\n";
+    let fixture = Fixture::beside(&[("/lib/Delegate.kt", library)], DELEGATING_CALLER);
+    assert_eq!(
+        fixture.local_origin("item", 1).as_deref(),
+        Some("/lib/Delegate.kt")
+    );
+}
+
+/// Copilot #338·3128
+#[test]
+fn extension_delegate_return_keeps_its_declaring_package() {
+    let library = "package lib\nclass Apple\nclass Delegate\n\
+        operator fun Delegate.getValue(thisRef: Any?, property: Any?): Apple = TODO()\n\
+        fun make(): Delegate = TODO()\n";
+    let fixture = Fixture::beside(&[("/lib/Delegate.kt", library)], DELEGATING_CALLER);
+    assert_eq!(
+        fixture.local_origin("item", 1).as_deref(),
+        Some("/lib/Delegate.kt")
+    );
 }

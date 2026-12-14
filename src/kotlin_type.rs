@@ -456,26 +456,6 @@ impl ResolvedType {
             })
     }
 
-    /// This type, every written name in it resolved in `file` instead.
-    pub(crate) fn written_at(&self, file: &Url) -> ResolvedType {
-        let at = |inner: &ResolvedType| inner.written_at(file);
-        let head = match &self.head {
-            TypeHead::Unresolved { written, .. } | TypeHead::Class { written, .. } => {
-                TypeHead::Unresolved {
-                    written: written.clone(),
-                    scope: file.clone(),
-                }
-            }
-            TypeHead::Function(function) => TypeHead::Function(Box::new(function.map(&at))),
-            TypeHead::TypeParameter(_) | TypeHead::Unknown => self.head.clone(),
-        };
-        ResolvedType {
-            head,
-            arguments: self.arguments.iter().map(|one| one.map(&at)).collect(),
-            nullability: self.nullability,
-        }
-    }
-
     /// The same arguments under another name, written where this type was:
     /// a map's `Map.Entry<K, V>`. `None` without arguments.
     pub(crate) fn with_path(&self, path: &str) -> Option<ResolvedType> {

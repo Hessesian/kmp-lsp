@@ -1092,8 +1092,8 @@ fn delegate_get_value_keeps_the_library_class_not_the_callers_same_named_one() {
         ),
     ];
     assert_eq!(
-        identifier_type_in_workspace(&files, "/app/Caller.kt", "item", 2),
-        None
+        identifier_type_in_workspace(&files, "/app/Caller.kt", "item", 2).as_deref(),
+        Some("Apple")
     );
 }
 
@@ -1126,24 +1126,6 @@ fn delegate_get_value_extension_is_chosen_by_receiver_not_by_name() {
 }
 
 // ─── review round 2: elvis identity and nullability ─────────────────────────
-
-/// `a.List` and `b.List` both shadow Kotlin's `List`; neither is the
-/// built-in, and they are not each other.
-#[test]
-fn shadowed_builtin_names_are_not_the_same_type_across_packages() {
-    use crate::indexer::infer::deps::InferDeps as _;
-    let indexer = Indexer::new();
-    let first = test_url("/a/First.kt");
-    let second = test_url("/b/Second.kt");
-    let plain = test_url("/c/Plain.kt");
-    indexer.index_content(&first, "package a\nclass List\n");
-    indexer.index_content(&second, "package b\nclass List\n");
-    indexer.index_content(&plain, "package c\nclass Other\n");
-    assert!(!indexer.same_type_in_scopes("List", &first, &second));
-    assert!(!indexer.same_type_in_scopes("List", &first, &plain));
-    assert!(indexer.same_type_in_scopes("List", &plain, &plain));
-    assert!(indexer.same_type_in_scopes("List", &plain, &test_url("/d/Other.kt")));
-}
 
 /// `pick(): List?` from `a`, `List()` constructed from `b`: the elvis has
 /// no single type.
@@ -1291,8 +1273,8 @@ fn get_value_extension_return_type_keeps_the_library_it_was_written_in() {
         ),
     ];
     assert_eq!(
-        identifier_type_in_workspace(&files, "/app/Use.kt", "item", 1),
-        None
+        identifier_type_in_workspace(&files, "/app/Use.kt", "item", 1).as_deref(),
+        Some("Apple")
     );
 }
 
