@@ -478,3 +478,16 @@ fn extension_delegate_return_keeps_its_declaring_package() {
         Some("/lib/Delegate.kt")
     );
 }
+
+/// The `Apple` of an inherited `getValue(): T` is the subclass's argument, not
+/// a class of the file that declares `getValue`.
+#[test]
+fn inherited_generic_getter_is_not_typed_from_the_supertype_file() {
+    let library = "package lib\nclass Apple\n\
+        open class Base<T> { operator fun getValue(thisRef: Any?, property: Any?): T = TODO() }\n";
+    let caller = "package app\nimport lib.Base\nclass Apple\n\
+        class AppleDelegate : Base<Apple>()\n\
+        fun use() {\n    val item by AppleDelegate()\n    item\n}\n";
+    let fixture = Fixture::beside(&[("/lib/Base.kt", library)], caller);
+    assert_eq!(fixture.local_type("item", 1), None);
+}

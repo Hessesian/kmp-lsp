@@ -324,3 +324,16 @@ fn join_widens_nullability_of_one_type() {
         TypeHead::Unknown
     ));
 }
+
+/// Every symbol of a JAR shares one URI, and its names have lost their
+/// packages: one spelling there is not one class.
+#[test]
+fn one_spelling_in_a_jar_is_not_one_class() {
+    let jar = Url::parse("jar:file:///libs/lib.jar").unwrap();
+    let scope = TypeScope {
+        file: &jar,
+        type_parameters: &[],
+    };
+    let item = ResolvedType::from_declaration_text("Unindexed", &scope);
+    assert_eq!(item.same_type(&item), TypeEquality::Undetermined);
+}

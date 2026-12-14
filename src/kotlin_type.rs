@@ -384,14 +384,18 @@ impl ResolvedType {
                     identity: theirs, ..
                 },
             ) => TypeEquality::of(identity == theirs),
-            // One name looked up from one file is one class, indexed or not.
+            // One name looked up from one source file is one class, indexed or
+            // not. A JAR is many files behind one URI.
             (
                 TypeHead::Unresolved { written, scope },
                 TypeHead::Unresolved {
                     written: their_written,
                     scope: their_scope,
                 },
-            ) if written.as_str() == their_written.as_str() && scope == their_scope => {
+            ) if written.as_str() == their_written.as_str()
+                && scope == their_scope
+                && scope.scheme() == "file" =>
+            {
                 TypeEquality::Same
             }
             (TypeHead::TypeParameter(parameter), TypeHead::TypeParameter(theirs)) => {
