@@ -141,9 +141,11 @@ impl ResolvedType {
     /// Lowers a type node structurally. A shape the lowering does not model
     /// keeps its text, as an unreadable declaration text does.
     pub(crate) fn from_syntax(node: Node<'_>, bytes: &[u8], scope: &TypeScope) -> ResolvedType {
-        let is_suspend = node
-            .prev_named_sibling()
-            .is_some_and(|sibling| says_suspend(sibling, bytes));
+        let is_suspend = std::iter::successors(node.prev_named_sibling(), |sibling| {
+            sibling.prev_named_sibling()
+        })
+        .find(|sibling| !sibling.is_extra())
+        .is_some_and(|sibling| says_suspend(sibling, bytes));
         let lowering = SyntaxLowering {
             bytes,
             scope: *scope,
@@ -237,6 +239,29 @@ impl ResolvedType {
             TypeHead::Function(function) => function.returns.written_in(),
             TypeHead::TypeParameter(_) | TypeHead::Unknown => None,
         }
+    }
+
+    /// Whether any part of the type, not only its head, is [`TypeHead::Unknown`].
+    pub(crate) fn contains_unknown(&self) -> bool {
+        let in_head = match &self.head {
+            TypeHead::Unknown => true,
+            TypeHead::Function(function) => {
+                function.returns.contains_unknown()
+                    || function
+                        .receiver
+                        .iter()
+                        .chain(&function.parameters)
+                        .any(ResolvedType::contains_unknown)
+            }
+            TypeHead::Unresolved { .. } | TypeHead::TypeParameter(_) => false,
+        };
+        in_head
+            || self.arguments.iter().any(|argument| match argument {
+                TypeArgument::Invariant(value)
+                | TypeArgument::Out(value)
+                | TypeArgument::In(value) => value.contains_unknown(),
+                TypeArgument::Star => false,
+            })
     }
 
     /// This type, every written name in it resolved in `file` instead.
@@ -469,7 +494,7 @@ impl<'a> TypeParser<'a> {
             // Only an adjacent `(` is an argument list; `@Composable () -> Unit`
             // is a function type.
             if self.rest.starts_with('(') {
-                self.rest = &self.rest[self.rest.find(')')? + 1..];
+                self.rest = after_argument_list(self.rest)?;
             }
         }
         Some(())
@@ -743,16 +768,24 @@ impl SyntaxLowering<'_> {
         };
         let parameter_list = node.first_child_of_kind(KIND_FUNCTION_TYPE_PARAMS)?;
         let mut parameters = Vec::new();
+        let mut suspension_of_next = Suspension::Regular;
         let mut cursor = parameter_list.walk();
         for child in parameter_list.named_children(&mut cursor) {
-            if child.kind() == KIND_PARAMETER {
-                parameters.push(self.wrapped(child, Suspension::Regular, depth)?);
-            } else if child.kind() != KIND_TYPE_MODIFIERS {
-                let is_suspend = child
-                    .prev_named_sibling()
-                    .is_some_and(|sibling| says_suspend(sibling, self.bytes));
-                parameters.push(self.lower(child, suspension_of(is_suspend), depth + 1)?);
+            if child.is_extra() {
+                continue;
             }
+            if child.kind() == KIND_TYPE_MODIFIERS {
+                if says_suspend(child, self.bytes) {
+                    suspension_of_next = Suspension::Suspend;
+                }
+                continue;
+            }
+            parameters.push(if child.kind() == KIND_PARAMETER {
+                self.wrapped(child, Suspension::Regular, depth)?
+            } else {
+                self.lower(child, suspension_of_next, depth + 1)?
+            });
+            suspension_of_next = Suspension::Regular;
         }
         // The return type is the last type child; the parameter list and
         // receiver are not type kinds.
@@ -842,6 +875,46 @@ fn after_block_comment(text: &str) -> Option<&str> {
         }
     }
     Some(rest)
+}
+
+/// `text`, which starts at `(`, past the matching `)`. Parentheses inside
+/// string or char literals and comments do not count.
+fn after_argument_list(text: &str) -> Option<&str> {
+    let mut rest = text;
+    let mut open_parentheses = 0usize;
+    loop {
+        if let Some(after) = after_block_comment(rest) {
+            rest = after;
+            continue;
+        }
+        let mut chars = rest.chars();
+        let char = chars.next()?;
+        rest = chars.as_str();
+        match char {
+            '(' => open_parentheses += 1,
+            ')' => {
+                open_parentheses = open_parentheses.checked_sub(1)?;
+                if open_parentheses == 0 {
+                    return Some(rest);
+                }
+            }
+            '"' | '\'' => rest = after_literal(rest, char)?,
+            _ => {}
+        }
+    }
+}
+
+/// `text` past the closing `quote`, honouring `\` escapes.
+fn after_literal(text: &str, quote: char) -> Option<&str> {
+    let mut chars = text.chars();
+    while let Some(char) = chars.next() {
+        if char == '\\' {
+            chars.next()?;
+        } else if char == quote {
+            return Some(chars.as_str());
+        }
+    }
+    None
 }
 
 fn is_identifier_char(char: char) -> bool {

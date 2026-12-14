@@ -182,3 +182,52 @@ fn both_lowerings_agree() {
         );
     }
 }
+
+/// Copilot #361
+#[test]
+fn annotation_arguments_are_skipped_whole() {
+    for text in [
+        "@Ann(Nested()) () -> Unit",
+        "@Ann(\")\") () -> Unit",
+        "@Ann(')', \"\\\")\") () -> Unit",
+        "@Ann(/* ) */ 1) () -> Unit",
+    ] {
+        assert!(is_function_type(text), "{text}");
+    }
+}
+
+/// Copilot #361: comments are extra nodes anywhere in a type.
+#[test]
+fn comments_do_not_break_the_syntax_lowering() {
+    let file = file();
+    let scope = TypeScope {
+        file: &file,
+        type_parameters: &[],
+    };
+    let cases = [
+        ("(Int, /* why */ String) -> Unit", "(Int, String) -> Unit"),
+        ("suspend /* why */ (Int) -> Unit", "suspend (Int) -> Unit"),
+        ("List<(Int) /* why */ -> Unit>", "List<(Int) -> Unit>"),
+        (
+            "(suspend /* why */ () -> Unit, Int) -> Unit",
+            "(suspend () -> Unit, Int) -> Unit",
+        ),
+    ];
+    for (written, expected) in cases {
+        let source = format!("val x: {written} = TODO()\n");
+        let document = parse_live(&source, lang_for_path("/a.kt").unwrap()).unwrap();
+        let type_node = crate::indexer::walk::descendants(document.tree.root_node())
+            .find(|node| node.kind() == KIND_VAR_DECL)
+            .and_then(|declaration| {
+                let mut cursor = declaration.walk();
+                let last = declaration
+                    .named_children(&mut cursor)
+                    .filter(|child| !child.is_extra())
+                    .last();
+                last
+            })
+            .unwrap_or_else(|| panic!("no type node for {written}"));
+        let lowered = ResolvedType::from_syntax(type_node, &document.bytes, &scope);
+        assert_eq!(lowered.to_string(), expected, "{written}");
+    }
+}

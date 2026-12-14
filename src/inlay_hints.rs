@@ -16,7 +16,7 @@ use std::sync::Arc;
 use tower_lsp::lsp_types::{InlayHint, InlayHintKind, InlayHintLabel, Position, Range, Url};
 
 use crate::indexer::apply_type_subst;
-use crate::indexer::infer_expr_type;
+use crate::indexer::infer_expr_type_resolved;
 use crate::indexer::live_tree::{lang_for_path, parse_live};
 use crate::indexer::Indexer;
 use crate::queries::{
@@ -338,7 +338,20 @@ fn infer_type_from_init<D: crate::indexer::InferDeps>(
     deps: &D,
     uri: &Url,
 ) -> Option<String> {
-    infer_expr_type(init, bytes, deps, uri)
+    hintable_type(init, bytes, deps, uri)
+}
+
+/// The expression's type as hint text. A type with an unknown part anywhere
+/// gets no hint.
+fn hintable_type<D: crate::indexer::InferDeps>(
+    expression: tree_sitter::Node<'_>,
+    bytes: &[u8],
+    deps: &D,
+    uri: &Url,
+) -> Option<String> {
+    infer_expr_type_resolved(expression, bytes, deps, uri)
+        .filter(|resolved| !resolved.contains_unknown())
+        .map(|resolved| resolved.to_string())
 }
 
 /// Add an inlay hint showing the inferred return type of a single-expression function.
@@ -404,7 +417,7 @@ fn hint_expr_body_return_type(
         return;
     }
 
-    if let Some(ty) = infer_expr_type(expr, bytes, idx.as_ref(), ctx.uri) {
+    if let Some(ty) = hintable_type(expr, bytes, idx.as_ref(), ctx.uri) {
         hints.push(type_hint(hint_pos, &ty));
     }
 }

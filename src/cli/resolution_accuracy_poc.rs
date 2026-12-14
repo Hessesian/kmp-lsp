@@ -81,6 +81,14 @@ fn append_record(dump: &mut Option<File>, file_label: &str, outcome: &ReferenceO
     }
 }
 
+/// Marks a dump no write error cut short; the transition script requires it.
+fn finish_dump(dump: Option<File>) {
+    let Some(mut file) = dump else { return };
+    if let Err(error) = writeln!(file, "#complete") {
+        eprintln!("reference dump stopped: {error}");
+    }
+}
+
 /// `file, line, col, name, receiver, outcome, target`, tab-separated.
 fn reference_record(file_label: &str, reference: &ReferenceOutcome) -> String {
     let (kind, target) = match &reference.outcome {
@@ -188,6 +196,7 @@ pub(crate) async fn run_resolution_accuracy(root: &Path) {
         }
     }
 
+    finish_dump(dump);
     print_report(total_files, files_with_parse_errors, &aggregator);
 }
 
