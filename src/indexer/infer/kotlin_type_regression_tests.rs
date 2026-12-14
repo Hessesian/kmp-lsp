@@ -213,3 +213,21 @@ fn nullable_type_parameter_receiver_is_a_type_parameter() {
     let fixture = Fixture::new("fun <T> T?.orDefault() { this }\n");
     assert_eq!(fixture.this_type(), None);
 }
+
+/// Pins Copilot #337·7063
+#[test]
+fn receiver_function_member_beats_inherited_extension() {
+    let fixture = Fixture::new(
+        "open class Base\n\
+         class Child : Base() {\n\
+         \x20   fun visit(block: Child.() -> Unit) {}\n\
+         }\n\
+         fun Base.visit(block: (String) -> Unit) {}\n\
+         fun use(child: Child) {\n\
+         \x20   child.visit {\n\
+         \x20       this\n\
+         \x20   }\n\
+         }\n",
+    );
+    assert_eq!(fixture.this_type().as_deref(), Some("Child"));
+}
