@@ -4,12 +4,19 @@
 //! exists (index and sidecar declaration text). Everything here is pure.
 
 // Consumers arrive with the following S1 commits; removed once they land.
-#![cfg_attr(not(test), allow(dead_code))]
+#![allow(dead_code)]
 
 use std::fmt;
 
 use tower_lsp::lsp_types::Url;
+use tree_sitter::Node;
 
+use crate::node_ext::NodeExt as _;
+use crate::queries::{
+    KIND_FUNCTION_TYPE, KIND_FUNCTION_TYPE_PARAMS, KIND_NOT_NULLABLE_TYPE, KIND_NULLABLE_TYPE,
+    KIND_PARAMETER, KIND_PARENTHESIZED_TYPE, KIND_RECEIVER_TYPE, KIND_TYPE_ARGS, KIND_TYPE_IDENT,
+    KIND_TYPE_MODIFIERS, KIND_TYPE_PROJECTION, KIND_USER_TYPE, KIND_VARIANCE_MODIFIER,
+};
 use crate::StrExt as _;
 
 /// Deepest type nesting the text parser follows before giving up.
@@ -132,6 +139,22 @@ impl ResolvedType {
         }
     }
 
+    /// Lowers a type node structurally. A shape the lowering does not model
+    /// keeps its text, as an unreadable declaration text does.
+    pub(crate) fn from_syntax(node: Node<'_>, bytes: &[u8], scope: &TypeScope) -> ResolvedType {
+        let is_suspend = node
+            .prev_named_sibling()
+            .is_some_and(|sibling| says_suspend(sibling, bytes));
+        let lowering = SyntaxLowering {
+            bytes,
+            scope: *scope,
+        };
+        lowering
+            .lower(node, suspension_of(is_suspend), 0)
+            .filter(|_| !node.has_error())
+            .unwrap_or_else(|| Self::as_written(node.utf8_text(bytes).unwrap_or(""), scope.file))
+    }
+
     fn as_written(text: &str, file: &Url) -> ResolvedType {
         let trimmed = text.trim();
         let (written, nullability) = match trimmed.strip_suffix('?') {
@@ -205,6 +228,36 @@ impl ResolvedType {
                 Some(argument.clone())
             }
             TypeArgument::In(_) | TypeArgument::Star => None,
+        }
+    }
+
+    /// S1 bridge, deleted in S5: the type as text.
+    pub(crate) fn as_type_str(&self) -> String {
+        self.to_string()
+    }
+
+    /// S1 bridge, deleted in S5: the type's dotted name, no arguments, no `?`.
+    pub(crate) fn type_path(&self) -> String {
+        self.to_string().dotted_ident_prefix()
+    }
+
+    /// S1 bridge, deleted in S5: the file whose imports and package resolve
+    /// the written name, which is not the call site for an inferred receiver.
+    pub(crate) fn declaring_uri_or<'a>(&'a self, fallback: &'a Url) -> &'a Url {
+        match &self.head {
+            TypeHead::Unresolved { scope, .. } => scope,
+            _ => fallback,
+        }
+    }
+
+    /// S1 bridge, deleted in S5: [`Self::declaring_uri_or`], except that a
+    /// `jar:` file has no imports to resolve against, so the caller's scope stays.
+    pub(crate) fn resolution_scope<'a>(&'a self, caller: &'a Url) -> &'a Url {
+        let declaring = self.declaring_uri_or(caller);
+        if declaring.scheme() == "file" {
+            declaring
+        } else {
+            caller
         }
     }
 
@@ -489,7 +542,7 @@ impl<'a> TypeParser<'a> {
             path.push('.');
             path.push_str(segment);
         }
-        Some(self.named_type(path, arguments))
+        Some(named_type(path, arguments, &self.scope))
     }
 
     fn type_arguments(&mut self) -> Option<Vec<TypeArgument>> {
@@ -512,21 +565,177 @@ impl<'a> TypeParser<'a> {
         }
         Some(arguments)
     }
+}
 
-    fn named_type(&self, path: String, arguments: Vec<TypeArgument>) -> ResolvedType {
-        if self.scope.type_parameters.contains(&path) {
-            return ResolvedType {
-                arguments,
-                ..ResolvedType::from_head(TypeHead::TypeParameter(TypeParameter { name: path }))
-            };
-        }
-        if let Some(function) = function_from_arity_name(&path, &arguments) {
-            return function;
-        }
-        ResolvedType {
+/// A written name with its arguments, as either lowering reads it.
+fn named_type(path: String, arguments: Vec<TypeArgument>, scope: &TypeScope) -> ResolvedType {
+    if scope.type_parameters.contains(&path) {
+        return ResolvedType {
             arguments,
-            ..ResolvedType::named(&path, self.scope.file)
+            ..ResolvedType::from_head(TypeHead::TypeParameter(TypeParameter { name: path }))
+        };
+    }
+    if let Some(function) = function_from_arity_name(&path, &arguments) {
+        return function;
+    }
+    ResolvedType {
+        arguments,
+        ..ResolvedType::named(&path, scope.file)
+    }
+}
+
+struct SyntaxLowering<'a> {
+    bytes: &'a [u8],
+    scope: TypeScope<'a>,
+}
+
+impl SyntaxLowering<'_> {
+    fn lower(&self, node: Node<'_>, suspension: Suspension, depth: usize) -> Option<ResolvedType> {
+        if depth >= MAX_TYPE_NESTING {
+            return None;
         }
+        match node.kind() {
+            KIND_USER_TYPE => self.user_type(node, depth),
+            KIND_NULLABLE_TYPE => Some(self.wrapped(node, suspension, depth)?.nullable()),
+            KIND_PARENTHESIZED_TYPE | KIND_RECEIVER_TYPE => self.wrapped(node, suspension, depth),
+            KIND_FUNCTION_TYPE => self.function_type(node, suspension, depth),
+            KIND_NOT_NULLABLE_TYPE => Some(ResolvedType::unknown()),
+            _ => None,
+        }
+    }
+
+    /// The single type inside a wrapper node; its `suspend` sits beside it.
+    fn wrapped(
+        &self,
+        node: Node<'_>,
+        suspension: Suspension,
+        depth: usize,
+    ) -> Option<ResolvedType> {
+        self.types_in(node, suspension, depth)?.pop()
+    }
+
+    /// Every type among `node`'s children, each with the `suspend` written
+    /// before it (`outer` for the first).
+    fn types_in(
+        &self,
+        node: Node<'_>,
+        outer: Suspension,
+        depth: usize,
+    ) -> Option<Vec<ResolvedType>> {
+        let mut suspension = outer;
+        let mut types = Vec::new();
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            match child.kind() {
+                KIND_TYPE_MODIFIERS => {
+                    if says_suspend(child, self.bytes) {
+                        suspension = Suspension::Suspend;
+                    }
+                }
+                KIND_USER_TYPE
+                | KIND_NULLABLE_TYPE
+                | KIND_PARENTHESIZED_TYPE
+                | KIND_FUNCTION_TYPE
+                | KIND_NOT_NULLABLE_TYPE => {
+                    types.push(self.lower(child, suspension, depth + 1)?);
+                    suspension = Suspension::Regular;
+                }
+                _ => {}
+            }
+        }
+        Some(types)
+    }
+
+    fn user_type(&self, node: Node<'_>, depth: usize) -> Option<ResolvedType> {
+        let mut path = String::new();
+        let mut arguments = Vec::new();
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            match child.kind() {
+                KIND_TYPE_IDENT => {
+                    arguments.is_empty().then_some(())?;
+                    if !path.is_empty() {
+                        path.push('.');
+                    }
+                    path.push_str(child.utf8_text(self.bytes).ok()?);
+                }
+                KIND_TYPE_ARGS => arguments = self.type_arguments(child, depth)?,
+                _ => {}
+            }
+        }
+        (!path.is_empty()).then(|| named_type(path, arguments, &self.scope))
+    }
+
+    fn type_arguments(&self, node: Node<'_>, depth: usize) -> Option<Vec<TypeArgument>> {
+        node.children_of_kind(KIND_TYPE_PROJECTION)
+            .into_iter()
+            .map(|projection| {
+                let variance = projection
+                    .first_child_of_kind("type_projection_modifiers")
+                    .and_then(|modifiers| modifiers.first_child_of_kind(KIND_VARIANCE_MODIFIER))
+                    .and_then(|modifier| modifier.utf8_text(self.bytes).ok());
+                let Some(argument) = self.wrapped(projection, Suspension::Regular, depth) else {
+                    let is_star = projection.utf8_text(self.bytes).ok()?.trim() == "*";
+                    return is_star.then_some(TypeArgument::Star);
+                };
+                Some(match variance {
+                    Some("in") => TypeArgument::In(argument),
+                    Some("out") => TypeArgument::Out(argument),
+                    _ => TypeArgument::Invariant(argument),
+                })
+            })
+            .collect()
+    }
+
+    fn function_type(
+        &self,
+        node: Node<'_>,
+        suspension: Suspension,
+        depth: usize,
+    ) -> Option<ResolvedType> {
+        let receiver = match node.first_child_of_kind(KIND_RECEIVER_TYPE) {
+            Some(receiver) => Some(self.lower(receiver, Suspension::Regular, depth + 1)?),
+            None => None,
+        };
+        let parameter_list = node.first_child_of_kind(KIND_FUNCTION_TYPE_PARAMS)?;
+        let mut parameters = Vec::new();
+        let mut cursor = parameter_list.walk();
+        for child in parameter_list.named_children(&mut cursor) {
+            if child.kind() == KIND_PARAMETER {
+                parameters.push(self.wrapped(child, Suspension::Regular, depth)?);
+            } else if child.kind() != KIND_TYPE_MODIFIERS {
+                let is_suspend = child
+                    .prev_named_sibling()
+                    .is_some_and(|sibling| says_suspend(sibling, self.bytes));
+                parameters.push(self.lower(child, suspension_of(is_suspend), depth + 1)?);
+            }
+        }
+        // The return type is the last type child; the parameter list and
+        // receiver are not type kinds.
+        let returns = self.wrapped(node, Suspension::Regular, depth)?;
+        Some(ResolvedType::from_head(TypeHead::Function(Box::new(
+            FunctionType {
+                receiver,
+                parameters,
+                returns,
+                suspension,
+            },
+        ))))
+    }
+}
+
+fn says_suspend(modifiers: Node<'_>, bytes: &[u8]) -> bool {
+    modifiers.kind() == KIND_TYPE_MODIFIERS
+        && modifiers
+            .utf8_text(bytes)
+            .is_ok_and(|text| text.split_whitespace().any(|word| word == "suspend"))
+}
+
+fn suspension_of(is_suspend: bool) -> Suspension {
+    if is_suspend {
+        Suspension::Suspend
+    } else {
+        Suspension::Regular
     }
 }
 

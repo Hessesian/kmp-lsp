@@ -977,7 +977,10 @@ fn field_hop_receiver_type_carries_the_declaring_file_as_its_origin() {
     };
 
     assert_eq!(receiver.type_path(), "ScreenFlowModel");
-    assert_eq!(receiver.declaring_uri(), &uri("/impl/Holder.kt"));
+    assert_eq!(
+        receiver.declaring_uri_or(&uri("/app/Caller.kt")),
+        &uri("/impl/Holder.kt")
+    );
 }
 
 /// The Moneta shape (`screenFlowInteractor.loadScreenData(..).text.scenes`): the

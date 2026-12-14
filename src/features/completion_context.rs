@@ -136,7 +136,7 @@ pub(crate) fn derive_dot_receiver(
         None
     } else {
         match CstQuery::new(node, &doc, index, uri).expr_type() {
-            Resolution::Resolved(resolved_type) => Some(resolved_type.as_type_str().to_owned()),
+            Resolution::Resolved(resolved_type) => Some(resolved_type.to_string()),
             _ => None,
         }
     };

@@ -137,7 +137,7 @@ impl Indexer {
     }
 
     /// `name` as a member of `receiver`'s type. The type's NAME is resolved in
-    /// the file it was written in ([`ResolvedType::declaring_uri`]), not the
+    /// the file it was written in ([`ResolvedType::declaring_uri_or`]), not the
     /// caller's: an inferred receiver (`holder.model.text`) is spelled in the
     /// callee's file, which imports it — the caller usually does not.
     pub(crate) fn find_member_of_type(

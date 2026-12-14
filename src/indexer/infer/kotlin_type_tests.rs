@@ -1,5 +1,9 @@
 use tower_lsp::lsp_types::Url;
 
+use crate::indexer::live_tree::{lang_for_path, parse_live};
+use crate::node_ext::NodeExt as _;
+use crate::queries::KIND_VAR_DECL;
+
 use super::{is_function_type, ResolvedType, TypeHead, TypeScope};
 
 fn file() -> Url {
@@ -134,4 +138,47 @@ fn unparseable_declaration_text_displays_as_written() {
         assert_eq!(lower(&format!("  {text} ")).to_string(), text);
     }
     assert!(lower("Outer<A>.Inner?").is_nullable());
+}
+
+#[test]
+fn syntax_and_text_lowerings_agree() {
+    let file = file();
+    let scope = TypeScope {
+        file: &file,
+        type_parameters: &[],
+    };
+    let extras = [
+        "Map<String, (Int) -> Unit>",
+        "(x: Int, y: String) -> Unit",
+        "((A) -> B).() -> C",
+        "Function1<Int, Unit>",
+        "T & Any",
+        "a.b.C<D<E>>.F",
+    ];
+    for text in ROUND_TRIPS.iter().chain(&extras) {
+        let source = format!("val x: {text} = TODO()\n");
+        let language = lang_for_path("/a.kt").unwrap();
+        let document = parse_live(&source, language).unwrap();
+        let type_node = document
+            .tree
+            .root_node()
+            .named_child(0)
+            .unwrap()
+            .first_child_of_kind(KIND_VAR_DECL)
+            .and_then(|declaration| {
+                declaration.named_child(declaration.named_child_count() as u32 - 1)
+            })
+            .unwrap_or_else(|| panic!("no type node for {text}"));
+
+        let structural = ResolvedType::from_syntax(type_node, &document.bytes, &scope);
+        let textual = ResolvedType::from_declaration_text(text, &scope);
+
+        assert_eq!(structural.to_string(), textual.to_string(), "{text}");
+        assert_eq!(structural.is_nullable(), textual.is_nullable(), "{text}");
+        assert_eq!(
+            std::mem::discriminant(structural.head()),
+            std::mem::discriminant(textual.head()),
+            "{text}"
+        );
+    }
 }

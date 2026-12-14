@@ -175,7 +175,7 @@ fn resolve_member_access(
             .and_then(|receiver_type| {
                 member_token_type_for_receiver(
                     indexer,
-                    receiver_type.as_type_str(),
+                    &receiver_type.as_type_str(),
                     &member_name,
                     uri,
                 )

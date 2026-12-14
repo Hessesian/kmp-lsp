@@ -272,6 +272,11 @@ pub(crate) const KIND_VALUE_ARG: &str = "value_argument";
 pub(crate) const KIND_VALUE_ARGS: &str = "value_arguments";
 pub(crate) const KIND_NULLABLE_TYPE: &str = "nullable_type";
 pub(crate) const KIND_USER_TYPE: &str = "user_type";
+pub(crate) const KIND_VARIANCE_MODIFIER: &str = "variance_modifier";
+pub(crate) const KIND_TYPE_PROJECTION: &str = "type_projection";
+pub(crate) const KIND_PARENTHESIZED_TYPE: &str = "parenthesized_type";
+pub(crate) const KIND_NOT_NULLABLE_TYPE: &str = "not_nullable_type";
+pub(crate) const KIND_FUNCTION_TYPE_PARAMS: &str = "function_type_parameters";
 /// Wraps the receiver in an extension `fun`/`val`/`var` declaration — a
 /// grammar-generation change (ABI 15, `fwcd/tree-sitter-kotlin` main as of
 /// 2026-02) versus the 0.3.8 crate's older shape, where the receiver's

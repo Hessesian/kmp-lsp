@@ -1219,7 +1219,7 @@ pub(super) fn resolve_call_expr_type<D: InferDeps>(
 }
 
 /// [`resolve_call_expr_type`] together with the file the answer's type name was
-/// spelled in (see `ResolvedType::declaring_uri`).
+/// spelled in (see `ResolvedType::declaring_uri_or`).
 pub(super) fn resolve_call_expr_type_with_origin<D: InferDeps>(
     node: tree_sitter::Node<'_>,
     bytes: &[u8],
