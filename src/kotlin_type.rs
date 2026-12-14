@@ -239,6 +239,35 @@ impl ResolvedType {
         }
     }
 
+    /// This type, every written name in it resolved in `file` instead.
+    pub(crate) fn written_at(&self, file: &Url) -> ResolvedType {
+        let at = |inner: &ResolvedType| inner.written_at(file);
+        let head = match &self.head {
+            TypeHead::Unresolved { written, .. } => TypeHead::Unresolved {
+                written: written.clone(),
+                scope: file.clone(),
+            },
+            TypeHead::Function(function) => TypeHead::Function(Box::new(FunctionType {
+                receiver: function.receiver.as_ref().map(at),
+                parameters: function.parameters.iter().map(at).collect(),
+                returns: at(&function.returns),
+                suspension: function.suspension,
+            })),
+            TypeHead::TypeParameter(_) | TypeHead::Unknown => self.head.clone(),
+        };
+        let arguments = self.arguments.iter().map(|argument| match argument {
+            TypeArgument::Invariant(value) => TypeArgument::Invariant(at(value)),
+            TypeArgument::Out(value) => TypeArgument::Out(at(value)),
+            TypeArgument::In(value) => TypeArgument::In(at(value)),
+            TypeArgument::Star => TypeArgument::Star,
+        });
+        ResolvedType {
+            head,
+            arguments: arguments.collect(),
+            nullability: self.nullability,
+        }
+    }
+
     /// The same arguments under another name, written where this type was:
     /// a map's `Map.Entry<K, V>`. `None` without arguments.
     pub(crate) fn with_path(&self, path: &str) -> Option<ResolvedType> {
@@ -388,15 +417,15 @@ impl<'a> TypeParser<'a> {
     }
 
     fn at_end(&self) -> bool {
-        self.rest.trim_start().is_empty()
+        skip_trivia(self.rest).is_empty()
     }
 
     fn peek(&self, token: &str) -> bool {
-        self.rest.trim_start().starts_with(token)
+        skip_trivia(self.rest).starts_with(token)
     }
 
     fn eat(&mut self, token: &str) -> bool {
-        let Some(after) = self.rest.trim_start().strip_prefix(token) else {
+        let Some(after) = skip_trivia(self.rest).strip_prefix(token) else {
             return false;
         };
         self.rest = after;
@@ -404,7 +433,7 @@ impl<'a> TypeParser<'a> {
     }
 
     fn eat_keyword(&mut self, keyword: &str) -> bool {
-        let Some(after) = self.rest.trim_start().strip_prefix(keyword) else {
+        let Some(after) = skip_trivia(self.rest).strip_prefix(keyword) else {
             return false;
         };
         if after.starts_with(is_identifier_char) {
@@ -415,7 +444,7 @@ impl<'a> TypeParser<'a> {
     }
 
     fn identifier(&mut self) -> Option<&'a str> {
-        let text = self.rest.trim_start();
+        let text = skip_trivia(self.rest);
         let length = match text.strip_prefix('`') {
             Some(quoted) => quoted.find('`')? + 2,
             None => text
@@ -779,6 +808,40 @@ fn function_from_arity_name(path: &str, arguments: &[TypeArgument]) -> Option<Re
             suspension: Suspension::Regular,
         },
     ))))
+}
+
+/// `text` past any whitespace and comments. Block comments nest in Kotlin; an
+/// unterminated one is left in place, so the parse fails.
+fn skip_trivia(text: &str) -> &str {
+    let mut rest = text.trim_start();
+    loop {
+        let after = if let Some(line_comment) = rest.strip_prefix("//") {
+            line_comment.find('\n').map(|end| &line_comment[end..])
+        } else {
+            after_block_comment(rest)
+        };
+        let Some(after) = after else { return rest };
+        rest = after.trim_start();
+    }
+}
+
+fn after_block_comment(text: &str) -> Option<&str> {
+    let mut rest = text.strip_prefix("/*")?;
+    let mut open_comments = 1usize;
+    while open_comments > 0 {
+        if let Some(after) = rest.strip_prefix("*/") {
+            open_comments -= 1;
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            open_comments += 1;
+            rest = after;
+        } else {
+            let mut chars = rest.chars();
+            chars.next()?;
+            rest = chars.as_str();
+        }
+    }
+    Some(rest)
 }
 
 fn is_identifier_char(char: char) -> bool {

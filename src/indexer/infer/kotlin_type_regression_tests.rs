@@ -243,3 +243,33 @@ fn annotated_type_argument_types_the_element() {
     );
     assert_eq!(fixture.local_type("item", 1).as_deref(), Some("Apple"));
 }
+
+impl Fixture {
+    fn type_of_first(&self, kind: &str) -> Option<String> {
+        let node = crate::indexer::walk::descendants(self.document.tree.root_node())
+            .find(|node| node.kind() == kind)
+            .expect("node of kind");
+        CstQuery::new(node, &self.document, &self.indexer, &self.uri)
+            .expr_type()
+            .resolved()
+            .map(|resolved| resolved.to_string())
+    }
+}
+
+/// Copilot #361: an unknown type must not come back as a name spelled `…`.
+#[test]
+fn parenthesized_unknown_stays_unknown() {
+    let fixture = Fixture::new("fun <T> use(value: T) { val item = (value as (T & Any)) }\n");
+    assert_eq!(fixture.type_of_first("parenthesized_expression"), None);
+}
+
+/// Copilot #361
+#[test]
+fn if_with_unknown_branches_stays_unknown() {
+    let fixture = Fixture::new(
+        "fun <T> use(value: T, flag: Boolean) {\n\
+         \x20   val item = if (flag) value as (T & Any) else value as (T & Any)\n\
+         }\n",
+    );
+    assert_eq!(fixture.type_of_first("if_expression"), None);
+}

@@ -739,7 +739,7 @@ fn infer_get_value_type(
     let (value_text, written_in) = with_origin(&value_type, uri);
     let names_the_same_type = deps.names_type_in_scope(&value_text, uri)
         && deps.same_type_in_scopes(&value_text, &written_in, uri);
-    names_the_same_type.then(|| lower(&value_text, uri))
+    names_the_same_type.then(|| value_type.written_at(uri))
 }
 
 /// The `getValue` member of the delegate type, with the `?` its declaration
@@ -1061,9 +1061,9 @@ fn infer_if_expr_type<D: InferDeps>(
         .into_iter();
     let then_expr = bodies.next()?.child(0)?;
     let else_expr = bodies.next()?.child(0)?;
-    let then_type = infer_expr_type_at_depth(then_expr, bytes, deps, uri, depth + 1)?.to_string();
-    let else_type = infer_expr_type_at_depth(else_expr, bytes, deps, uri, depth + 1)?.to_string();
-    (then_type == else_type).then(|| lower(&then_type, uri))
+    let then_type = infer_expr_type_at_depth(then_expr, bytes, deps, uri, depth + 1)?;
+    let else_type = infer_expr_type_at_depth(else_expr, bytes, deps, uri, depth + 1)?;
+    (then_type.to_string() == else_type.to_string()).then(|| then_type.written_at(uri))
 }
 
 /// `a..b` or `a..<b`: infer `IntRange` only when both operands are integer
@@ -1100,7 +1100,7 @@ fn infer_parenthesized_expr_type<D: InferDeps>(
 ) -> Option<ResolvedType> {
     let inner = node.named_child(0)?;
     infer_expr_type_at_depth(inner, bytes, deps, uri, depth + 1)
-        .map(|resolved| lower(&resolved.to_string(), uri))
+        .map(|resolved| resolved.written_at(uri))
 }
 
 /// Numeric rank for Kotlin's arithmetic operand-promotion, highest wins

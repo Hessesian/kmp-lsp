@@ -1173,3 +1173,15 @@ fn annotated_function_parameter_accepts_a_trailing_lambda() {
     };
     assert_eq!(best_candidate_index(&candidates, shape), Some(1));
 }
+
+/// Copilot #361
+#[test]
+fn comment_inside_a_function_type_keeps_it_function_shaped() {
+    for text in [
+        "() /* callback */ -> Unit",
+        "/* a /* nested */ one */ (Int) -> Unit",
+        "(Int) // why\n -> Unit",
+    ] {
+        assert!(crate::kotlin_type::is_function_type(text), "{text}");
+    }
+}
