@@ -70,6 +70,7 @@ pub(crate) mod cst_symbol;
 pub(crate) mod deps;
 pub(crate) mod expr_type;
 pub(crate) mod it_this;
+pub(crate) mod kotlin_type;
 pub(crate) mod lambda;
 pub(crate) mod lambda_resolution;
 pub(crate) mod sig;
