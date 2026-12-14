@@ -1,0 +1,160 @@
+//! Which declaration a written type name stands for.
+
+use tower_lsp::lsp_types::{Location, SymbolKind, Url};
+
+use crate::indexer::Indexer;
+use crate::kotlin_type::ClassIdentity;
+use crate::resolver::find::find_name_scoped_to_container;
+use crate::resolver::package::location_package;
+use crate::resolver::{
+    find_symbol_in_package, resolve_symbol_scoped_only, resolve_type_path_declarations,
+    split_package_prefix, ResolveIo,
+};
+use crate::StrExt as _;
+
+const CLASS_LIKE: [SymbolKind; 5] = [
+    SymbolKind::CLASS,
+    SymbolKind::INTERFACE,
+    SymbolKind::ENUM,
+    SymbolKind::OBJECT,
+    SymbolKind::STRUCT,
+];
+
+/// What the declarations a file sees say about a written name.
+enum Visible {
+    Nothing,
+    OneClass(ClassIdentity),
+    /// Different classes, or a declaration with no readable path.
+    Unclear,
+}
+
+/// The class `written` names in `scope`: the declarations that file sees, when
+/// they are all one class, else the Kotlin built-in of that name.
+pub(crate) fn class_identity(
+    indexer: &Indexer,
+    written: &str,
+    scope: &Url,
+) -> Option<ClassIdentity> {
+    match visible_class(indexer, written, scope) {
+        Visible::OneClass(identity) => Some(identity),
+        Visible::Unclear => None,
+        Visible::Nothing => builtin_identity(written),
+    }
+}
+
+/// A bare root must be in scope at `scope`: the type-path walk also falls back
+/// to names that file cannot see.
+fn visible_class(indexer: &Indexer, written: &str, scope: &Url) -> Visible {
+    let root = written.split('.').next().unwrap_or(written);
+    let is_package_qualified = root.starts_with_lowercase();
+    if !is_package_qualified && resolve_symbol_scoped_only(indexer, root, scope).is_empty() {
+        return Visible::Nothing;
+    }
+    let mut declarations =
+        resolve_type_path_declarations(indexer, written, scope, ResolveIo::IndexOnly);
+    if is_package_qualified && declarations.is_empty() {
+        declarations.extend(package_member(indexer, written));
+    }
+    let mut identities = declarations
+        .iter()
+        .map(|location| declared_identity(indexer, location));
+    let Some(first) = identities.next() else {
+        return Visible::Nothing;
+    };
+    match first {
+        Some(first) if identities.all(|identity| identity.as_ref() == Some(&first)) => {
+            Visible::OneClass(first)
+        }
+        _ => Visible::Unclear,
+    }
+}
+
+/// `package.Outer.Item` looked up in the package itself, for a file that does
+/// not import it.
+fn package_member(indexer: &Indexer, written: &str) -> Option<Location> {
+    let (package, path) = split_package_prefix(written);
+    let mut segments = path.split('.');
+    let outer = find_symbol_in_package(indexer, segments.next()?, package?)?;
+    segments.try_fold(outer, |declaration, segment| {
+        find_name_scoped_to_container(indexer, segment, &declaration)
+    })
+}
+
+fn declared_identity(indexer: &Indexer, location: &Location) -> Option<ClassIdentity> {
+    let package = location_package(indexer, location).unwrap_or_default();
+    let path = nested_path(indexer, location)?;
+    Some(ClassIdentity::new(&package, &path))
+}
+
+/// `Outer.Item` for the declaration at `location`.
+fn nested_path(indexer: &Indexer, location: &Location) -> Option<String> {
+    let uri = location.uri.as_str();
+    if let Some(jar) = indexer.jar_files.get(uri) {
+        // A JAR symbol's line is its index, and it names one outer class.
+        let symbol = jar.symbols.get(location.range.start.line as usize)?;
+        return Some(match &symbol.container {
+            Some(container) if !container.is_empty() => format!("{container}.{}", symbol.name),
+            _ => symbol.name.clone(),
+        });
+    }
+    let file = indexer.files.get(uri)?;
+    let declaration = location.range.start;
+    let mut enclosing: Vec<_> = file
+        .symbols
+        .iter()
+        .filter(|symbol| CLASS_LIKE.contains(&symbol.kind))
+        .filter(|symbol| symbol.range.start <= declaration && declaration <= symbol.range.end)
+        .collect();
+    enclosing.sort_by_key(|symbol| symbol.range.start);
+    let names: Vec<&str> = enclosing
+        .iter()
+        .map(|symbol| symbol.name.as_str())
+        .collect();
+    (!names.is_empty()).then(|| names.join("."))
+}
+
+fn builtin_identity(written: &str) -> Option<ClassIdentity> {
+    let (package, name) = split_package_prefix(written);
+    let builtin = builtin_package(name)?;
+    let names_it = package.is_none_or(|package| package == builtin);
+    names_it.then(|| ClassIdentity::new(builtin, name))
+}
+
+/// The package of a type visible without an import.
+pub(crate) fn builtin_package(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "Iterable"
+        | "Iterator"
+        | "List"
+        | "ListIterator"
+        | "Map"
+        | "MutableCollection"
+        | "MutableIterable"
+        | "MutableIterator"
+        | "MutableList"
+        | "MutableListIterator"
+        | "MutableMap"
+        | "MutableSet"
+        | "Set" => "kotlin.collections",
+        "AutoCloseable"
+        | "Class"
+        | "Error"
+        | "Exception"
+        | "IllegalArgumentException"
+        | "IllegalStateException"
+        | "IndexOutOfBoundsException"
+        | "NullPointerException"
+        | "Object"
+        | "RuntimeException"
+        | "Runnable"
+        | "StringBuilder"
+        | "Thread"
+        | "UnsupportedOperationException" => "java.lang",
+        "Any" | "Array" | "Boolean" | "BooleanArray" | "Byte" | "ByteArray" | "Char"
+        | "CharArray" | "CharSequence" | "Cloneable" | "Comparable" | "Double" | "DoubleArray"
+        | "Enum" | "Float" | "FloatArray" | "Int" | "IntArray" | "Long" | "LongArray"
+        | "Nothing" | "Number" | "Pair" | "Short" | "ShortArray" | "String" | "Throwable"
+        | "Triple" | "Unit" => "kotlin",
+        _ => return None,
+    })
+}

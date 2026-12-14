@@ -17,6 +17,7 @@
 //! `find_fun_signature_full`, which may perform on-demand rg indexing.
 //! Callers should not assume this is a pure in-memory lookup.
 
+use crate::kotlin_type::ClassIdentity;
 use tower_lsp::lsp_types::Url;
 
 use crate::types::SymbolEntry;
@@ -415,6 +416,14 @@ pub(crate) trait InferDeps {
     /// The default implementation returns `false`; overridden by `Indexer`.
     fn names_type_in_scope(&self, _type_text: &str, _uri: &Url) -> bool {
         false
+    }
+
+    /// The class `written` names from `scope`'s declarations, package and
+    /// imports, or the Kotlin built-in of that name.
+    ///
+    /// The default implementation returns `None`; overridden by `Indexer`.
+    fn class_identity(&self, _written: &str, _scope: &Url) -> Option<ClassIdentity> {
+        None
     }
 
     /// Whether `type_text`, written in `first_uri` and in `second_uri`, names

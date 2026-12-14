@@ -196,16 +196,14 @@ const LITERAL_PATTERNS: &[Bypass] = &[
     Bypass {
         pattern: "same_type_in_scopes(",
         allowed: &[
-            ("src/indexer/infer/cst_lambda.rs", 2),
             ("src/indexer/infer/deps.rs", 1),
-            ("src/indexer/infer/expr_type.rs", 2),
+            ("src/indexer/infer/expr_type.rs", 1),
             ("src/resolver/infer_deps.rs", 1),
         ],
     },
     Bypass {
         pattern: "names_type_in_scope(",
         allowed: &[
-            ("src/indexer/infer/cst_lambda.rs", 1),
             ("src/indexer/infer/deps.rs", 1),
             ("src/indexer/infer/expr_type.rs", 2),
             ("src/resolver/infer_deps.rs", 1),

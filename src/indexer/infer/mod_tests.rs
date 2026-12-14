@@ -998,13 +998,14 @@ fn elvis_with_a_user_error_function_returning_a_value_is_unknown() {
     assert_eq!(identifier_type(source, "item", 2), None);
 }
 
-/// `left ?: (right)` is still nullable when `right` is.
+/// `expr_type` reads a local without its `?`; the local's own type keeps it
+/// (`elvis_of_two_nullable_sides_is_nullable`).
 #[test]
-fn elvis_with_a_parenthesized_nullable_default_is_unknown() {
+fn elvis_with_a_parenthesized_nullable_default_takes_the_class() {
     let source = "class Apple\n\
                   fun first(item: Int) = item\n\
                   fun use(left: Apple?, right: Apple?) { val item = left ?: (right); item }\n";
-    assert_eq!(identifier_type(source, "item", 2), None);
+    assert_eq!(identifier_type(source, "item", 2).as_deref(), Some("Apple"));
 }
 
 #[test]

@@ -350,6 +350,13 @@ impl InferDeps for Indexer {
             !crate::resolver::resolve_symbol_scoped_only(self, root, uri).is_empty();
         root_in_scope && path_resolves()
     }
+    fn class_identity(
+        &self,
+        written: &str,
+        scope: &Url,
+    ) -> Option<crate::kotlin_type::ClassIdentity> {
+        crate::resolver::class_identity::class_identity(self, written, scope)
+    }
     fn same_type_in_scopes(&self, type_text: &str, first_uri: &Url, second_uri: &Url) -> bool {
         let declarations_of = |type_path: &str, uri: &Url| {
             crate::resolver::resolve_type_path_declarations(

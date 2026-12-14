@@ -3,9 +3,11 @@
 use tower_lsp::lsp_types::Url;
 use tree_sitter::Node;
 
+use crate::indexer::infer::deps::InferDeps as _;
 use crate::indexer::infer::CstQuery;
 use crate::indexer::live_tree::{parse_live, LiveDoc};
 use crate::indexer::Indexer;
+use crate::kotlin_type::ClassIdentity;
 
 struct Fixture {
     document: LiveDoc,
@@ -14,6 +16,15 @@ struct Fixture {
 }
 
 impl Fixture {
+    /// `source` as the open file, with `others` indexed beside it.
+    fn beside(others: &[(&str, &str)], source: &str) -> Fixture {
+        let fixture = Fixture::new(source);
+        for (path, other) in others {
+            fixture.indexer.index_content(&file_url(path), other);
+        }
+        fixture
+    }
+
     fn new(source: &str) -> Fixture {
         let document =
             parse_live(source, tree_sitter_kotlin::LANGUAGE.into()).expect("kotlin parse");
@@ -272,4 +283,152 @@ fn if_with_unknown_branches_stays_unknown() {
          }\n",
     );
     assert_eq!(fixture.type_of_first("if_expression"), None);
+}
+
+fn indexed(files: &[(&str, &str)]) -> Indexer {
+    let indexer = Indexer::new();
+    for (path, source) in files {
+        indexer.index_content(&file_url(path), source);
+    }
+    indexer
+}
+
+fn file_url(path: &str) -> Url {
+    Url::parse(&format!("file://{path}")).unwrap()
+}
+
+fn identity(indexer: &Indexer, written: &str, path: &str) -> Option<ClassIdentity> {
+    indexer.class_identity(written, &file_url(path))
+}
+
+/// Copilot #338·2949, #338·4829
+#[test]
+fn a_shadowed_builtin_is_another_class() {
+    let indexer = indexed(&[
+        ("/a/List.kt", "package a\nclass List\n"),
+        ("/b/Plain.kt", "package b\nclass Other\n"),
+    ]);
+    assert_eq!(
+        identity(&indexer, "List", "/a/List.kt"),
+        Some(ClassIdentity::new("a", "List"))
+    );
+    assert_eq!(
+        identity(&indexer, "List", "/b/Plain.kt"),
+        Some(ClassIdentity::new("kotlin.collections", "List"))
+    );
+    assert_eq!(
+        identity(&indexer, "kotlin.collections.List", "/b/Plain.kt"),
+        identity(&indexer, "List", "/b/Plain.kt")
+    );
+}
+
+#[test]
+fn nested_classes_keep_their_path() {
+    let indexer = indexed(&[
+        ("/a/Outer.kt", "package a\nclass Outer { class Item }\n"),
+        ("/b/Outer.kt", "package b\nclass Outer { class Item }\n"),
+        ("/c/Item.kt", "package c\nclass Item\n"),
+    ]);
+    assert_eq!(
+        identity(&indexer, "Outer.Item", "/a/Outer.kt"),
+        Some(ClassIdentity::new("a", "Outer.Item"))
+    );
+    assert_eq!(
+        identity(&indexer, "b.Outer.Item", "/c/Item.kt"),
+        Some(ClassIdentity::new("b", "Outer.Item"))
+    );
+    assert_eq!(
+        identity(&indexer, "Item", "/c/Item.kt"),
+        Some(ClassIdentity::new("c", "Item"))
+    );
+}
+
+#[test]
+fn one_name_in_two_jars_is_one_class() {
+    let indexer = indexed(&[("/app/Use.kt", "package app\nimport lib.Widget\n")]);
+    for jar in ["/fake/first.jar", "/fake/second.jar"] {
+        crate::indexer::jar::populate_from_symbols(
+            &indexer,
+            std::path::Path::new(jar),
+            &[crate::sidecar::SidecarSymbol {
+                name: "Widget".into(),
+                kind: "class".into(),
+                container: String::new(),
+                detail: "class Widget".into(),
+                doc: String::new(),
+                type_params: vec![],
+                extension_receiver_type: String::new(),
+                trailing_lambda: false,
+                deprecated: false,
+                pkg: "lib".into(),
+                top_level: true,
+                supers: vec![],
+            }],
+        );
+    }
+    assert_eq!(
+        identity(&indexer, "Widget", "/app/Use.kt"),
+        Some(ClassIdentity::new("lib", "Widget"))
+    );
+}
+
+/// Copilot #338·5829
+#[test]
+fn every_builtin_name_has_a_package() {
+    for name in crate::text_utils::KOTLIN_BUILTIN_TYPES {
+        assert!(
+            crate::resolver::class_identity::builtin_package(name).is_some(),
+            "{name}"
+        );
+    }
+}
+
+/// `a.Item` and `b.Item`, each with a function returning it.
+const TWO_ITEMS: &[(&str, &str)] = &[
+    (
+        "/a/Item.kt",
+        "package a\nclass Item\nfun first(): Item? = null\n",
+    ),
+    (
+        "/b/Item.kt",
+        "package b\nclass Item\nfun second(): Item = Item()\n",
+    ),
+];
+
+/// Copilot #338·5912
+#[test]
+fn elvis_of_same_named_classes_from_two_packages_is_unknown() {
+    let fixture = Fixture::beside(
+        TWO_ITEMS,
+        "import a.first\nimport b.second\n\
+         fun use() { val item = first() ?: second(); item }\n",
+    );
+    assert_eq!(fixture.local_type("item", 1), None);
+}
+
+#[test]
+fn if_of_same_named_classes_from_two_packages_is_unknown() {
+    let fixture = Fixture::beside(
+        TWO_ITEMS,
+        "import a.first\nimport b.second\n\
+         fun use(flag: Boolean) { val item = if (flag) first() else second(); item }\n",
+    );
+    assert_eq!(fixture.local_type("item", 1), None);
+}
+
+#[test]
+fn elvis_of_two_nullable_sides_is_nullable() {
+    for right_side in ["right", "(right)"] {
+        let fixture = Fixture::new(&format!(
+            "class Apple\n\
+             fun use(left: Apple?, right: Apple?) {{ val item = left ?: {right_side}; item }}\n"
+        ));
+        assert_eq!(fixture.local_type("item", 1).as_deref(), Some("Apple?"));
+        assert_eq!(
+            fixture
+                .type_of_first(crate::queries::KIND_ELVIS_EXPR)
+                .as_deref(),
+            Some("Apple?")
+        );
+    }
 }

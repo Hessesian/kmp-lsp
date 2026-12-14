@@ -197,23 +197,40 @@ fn infer_elvis_type(
     let left = operands.next()?;
     let right = operands.last()?;
     let non_null_left = infer_initializer_type(left, bytes, deps, uri, depth + 1)?.without_null();
-    let (left_written, left_uri) = with_origin(&non_null_left, uri);
-    let right_agrees = is_nothing_typed(right, bytes, deps, uri)
-        || (reports_its_nullability(right, bytes, deps, uri, depth + 1)
-            && infer_initializer_type(right, bytes, deps, uri, depth + 1).is_some_and(|right| {
-                let (right_written, right_uri) = with_origin(&right, uri);
-                right_written == left_written
-                    && (left_uri == right_uri
-                        || deps.same_type_in_scopes(&left_written, &left_uri, &right_uri))
-            }));
-    if !right_agrees {
+    let is_nullable = if is_nothing_typed(right, bytes, deps, uri) {
+        false
+    } else if reports_its_nullability(right, bytes, deps, uri, depth + 1) {
+        let right_type = infer_initializer_type(right, bytes, deps, uri, depth + 1)?;
+        joined(&non_null_left, &right_type, deps)?.is_nullable()
+    } else {
         return None;
-    }
-    match form {
-        TypeTextForm::AsWritten => Some(non_null_left),
-        TypeTextForm::BareName => infer_expr_type_at_depth(left, bytes, deps, uri, depth + 1)
-            .map(|left_type| left_type.without_null()),
-    }
+    };
+    let left_type = match form {
+        TypeTextForm::AsWritten => non_null_left,
+        TypeTextForm::BareName => {
+            infer_expr_type_at_depth(left, bytes, deps, uri, depth + 1)?.without_null()
+        }
+    };
+    Some(if is_nullable {
+        left_type.nullable()
+    } else {
+        left_type
+    })
+}
+
+/// The one type both sides have, `None` when they are not the same class.
+fn joined(
+    left: &ResolvedType,
+    right: &ResolvedType,
+    deps: &impl InferDeps,
+) -> Option<ResolvedType> {
+    let joined = identified(left, deps).join(&identified(right, deps));
+    (!matches!(joined.head(), TypeHead::Unknown)).then_some(joined)
+}
+
+/// `resolved` with its class names looked up, ready to be compared.
+pub(super) fn identified(resolved: &ResolvedType, deps: &impl InferDeps) -> ResolvedType {
+    resolved.identified(&|written, scope| deps.class_identity(written, scope))
 }
 
 /// Whether the type `infer_initializer_type` gives `expression` says if it
@@ -1063,7 +1080,12 @@ fn infer_if_expr_type<D: InferDeps>(
     let else_expr = bodies.next()?.child(0)?;
     let then_type = infer_expr_type_at_depth(then_expr, bytes, deps, uri, depth + 1)?;
     let else_type = infer_expr_type_at_depth(else_expr, bytes, deps, uri, depth + 1)?;
-    (then_type.to_string() == else_type.to_string()).then(|| then_type.written_at(uri))
+    let is_nullable = joined(&then_type, &else_type, deps)?.is_nullable();
+    Some(if is_nullable {
+        then_type.nullable()
+    } else {
+        then_type
+    })
 }
 
 /// `a..b` or `a..<b`: infer `IntRange` only when both operands are integer
