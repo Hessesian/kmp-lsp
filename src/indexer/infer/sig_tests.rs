@@ -1155,3 +1155,21 @@ fn function_n_parameter_accepts_a_trailing_lambda() {
     };
     assert_eq!(best_candidate_index(&candidates, shape), Some(1));
 }
+
+/// A composable slot is a function type: its annotation does not stop it from
+/// taking a trailing lambda.
+#[test]
+fn annotated_function_parameter_accepts_a_trailing_lambda() {
+    let candidates = [
+        ("count: Int".to_owned(), (1, 1)),
+        (
+            "content: @Composable LazyItemScope.() -> Unit".to_owned(),
+            (1, 1),
+        ),
+    ];
+    let shape = super::super::deps::CallShape {
+        arg_count: 1,
+        trailing_lambda: true,
+    };
+    assert_eq!(best_candidate_index(&candidates, shape), Some(1));
+}
