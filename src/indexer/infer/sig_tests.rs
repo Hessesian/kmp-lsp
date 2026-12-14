@@ -1120,19 +1120,68 @@ fn declaration_signature_does_not_trust_required_count_of_compiled_jar_symbol() 
     );
 }
 
-// ─── is_lambda_shaped ────────────────────────────────────────────────────────
+// ─── trailing-lambda shape ────────────────────────────────────────────────────────
 
 #[test]
-fn receiver_function_types_are_lambda_shaped() {
+fn receiver_function_types_are_function_shaped() {
     for type_text in [
         "Child.() -> Unit",
         "suspend Child.(String) -> Unit",
         "(Child.() -> Unit)?",
         "(String) -> Unit",
     ] {
-        assert!(is_lambda_shaped(type_text), "{type_text}");
+        assert!(
+            crate::kotlin_type::is_function_type(type_text),
+            "{type_text}"
+        );
     }
     for type_text in ["Child", "List<Child.Inner>", "() ", "Map<String, Int>"] {
-        assert!(!is_lambda_shaped(type_text), "{type_text}");
+        assert!(
+            !crate::kotlin_type::is_function_type(type_text),
+            "{type_text}"
+        );
+    }
+}
+
+#[test]
+fn function_n_parameter_accepts_a_trailing_lambda() {
+    let candidates = [
+        ("count: Int".to_owned(), (1, 1)),
+        ("block: Function1<Int, Unit>".to_owned(), (1, 1)),
+    ];
+    let shape = super::super::deps::CallShape {
+        arg_count: 1,
+        trailing_lambda: true,
+    };
+    assert_eq!(best_candidate_index(&candidates, shape), Some(1));
+}
+
+/// A composable slot is a function type: its annotation does not stop it from
+/// taking a trailing lambda.
+#[test]
+fn annotated_function_parameter_accepts_a_trailing_lambda() {
+    let candidates = [
+        ("count: Int".to_owned(), (1, 1)),
+        (
+            "content: @Composable LazyItemScope.() -> Unit".to_owned(),
+            (1, 1),
+        ),
+    ];
+    let shape = super::super::deps::CallShape {
+        arg_count: 1,
+        trailing_lambda: true,
+    };
+    assert_eq!(best_candidate_index(&candidates, shape), Some(1));
+}
+
+/// Copilot #361
+#[test]
+fn comment_inside_a_function_type_keeps_it_function_shaped() {
+    for text in [
+        "() /* callback */ -> Unit",
+        "/* a /* nested */ one */ (Int) -> Unit",
+        "(Int) // why\n -> Unit",
+    ] {
+        assert!(crate::kotlin_type::is_function_type(text), "{text}");
     }
 }

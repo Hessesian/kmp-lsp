@@ -607,7 +607,7 @@ fn local_type_at(source: &str, name: &str, occurrence: usize) -> Option<String> 
         .nth(occurrence)
         .expect("identifier occurrence");
     match crate::indexer::infer_local_type_at(name, identifier, &live_doc.bytes, &indexer, &uri) {
-        crate::indexer::BindingType::Typed { type_text, .. } => Some(type_text),
+        crate::indexer::BindingType::Typed(resolved) => Some(resolved.to_string()),
         crate::indexer::BindingType::LocalUnknown | crate::indexer::BindingType::NotLocal => None,
     }
 }
@@ -2033,7 +2033,7 @@ fn local_type_in_workspace(
         .nth(occurrence)
         .expect("identifier occurrence");
     match crate::indexer::infer_local_type_at(name, identifier, &live_doc.bytes, &indexer, &uri) {
-        crate::indexer::BindingType::Typed { type_text, .. } => Some(type_text),
+        crate::indexer::BindingType::Typed(resolved) => Some(resolved.to_string()),
         crate::indexer::BindingType::LocalUnknown | crate::indexer::BindingType::NotLocal => None,
     }
 }

@@ -78,8 +78,8 @@ fn analyze_when<'a>(
                 .expr_type()
                 .resolved()?;
             (
-                subject_type.as_type_str().to_owned(),
-                subject_type.declaring_uri().clone(),
+                subject_type.as_type_str(),
+                subject_type.declaring_uri_or(uri).clone(),
             )
         }
         // `userData.themeBrand` — walk the field chain to its leaf type.

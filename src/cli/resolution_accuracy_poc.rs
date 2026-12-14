@@ -18,12 +18,14 @@
 //! `FilteredCandidate` is ambiguous by design (see `ResolutionOutcome`'s
 //! doc) and needs spot-checking, not blind trust.
 
+use std::fs::{File, OpenOptions};
+use std::io::Write as _;
 use std::path::Path;
 
 use tower_lsp::lsp_types::Url;
 
 use crate::features::unresolved_symbol_diagnostics::{
-    collect_resolution_outcomes, ResolutionAccuracyAggregator,
+    collect_resolution_outcomes, ReferenceOutcome, ResolutionAccuracyAggregator, ResolutionOutcome,
 };
 use crate::indexer::live_tree::{lang_for_path, parse_live};
 use crate::indexer::Indexer;
@@ -42,6 +44,7 @@ fn scan_file(
     source: &str,
     file_label: &str,
     aggregator: &mut ResolutionAccuracyAggregator,
+    dump: &mut Option<File>,
 ) -> Option<bool> {
     let lang = lang_for_path(uri.path())?;
     let doc = parse_live(source, lang)?;
@@ -51,8 +54,62 @@ fn scan_file(
     indexer.remove_live_tree(uri);
     for outcome in &outcomes {
         aggregator.add(file_label, outcome);
+        append_record(dump, file_label, outcome);
     }
     Some(has_parse_error)
+}
+
+/// The per-reference dump named by `KMP_ACCURACY_DUMP`, read by
+/// `scripts/accuracy-transitions.py`.
+fn open_dump() -> Option<File> {
+    let path = std::env::var_os("KMP_ACCURACY_DUMP")?;
+    match OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(file) => Some(file),
+        Err(error) => {
+            eprintln!("cannot open {}: {error}", Path::new(&path).display());
+            None
+        }
+    }
+}
+
+/// Appends one record; the first write error ends dumping, not the run.
+fn append_record(dump: &mut Option<File>, file_label: &str, outcome: &ReferenceOutcome) {
+    let Some(file) = dump else { return };
+    if let Err(error) = writeln!(file, "{}", reference_record(file_label, outcome)) {
+        eprintln!("reference dump stopped: {error}");
+        *dump = None;
+    }
+}
+
+/// Marks a dump no write error cut short; the transition script requires it.
+fn finish_dump(dump: Option<File>) {
+    let Some(mut file) = dump else { return };
+    if let Err(error) = writeln!(file, "#complete") {
+        eprintln!("reference dump stopped: {error}");
+    }
+}
+
+/// `file, line, col, name, receiver, outcome, target`, tab-separated.
+fn reference_record(file_label: &str, reference: &ReferenceOutcome) -> String {
+    let (kind, target) = match &reference.outcome {
+        ResolutionOutcome::Success { locations, .. } => {
+            let target = locations.first().map(|location| {
+                let start = location.range.start;
+                format!("{}:{}:{}", location.uri, start.line, start.character)
+            });
+            ("success", target)
+        }
+        ResolutionOutcome::FilteredCandidate => ("filtered", None),
+        ResolutionOutcome::Gap => ("gap", None),
+    };
+    format!(
+        "{file_label}\t{}\t{}\t{}\t{}\t{kind}\t{}",
+        reference.line,
+        reference.col,
+        reference.name,
+        reference.receiver_type.as_deref().unwrap_or("-"),
+        target.as_deref().unwrap_or("-"),
+    )
 }
 
 /// Run the benchmark over every indexed workspace `.kt`/`.java` file under
@@ -104,6 +161,7 @@ pub(crate) async fn run_resolution_accuracy(root: &Path) {
     let mut total_files = 0usize;
     let mut files_with_parse_errors = 0usize;
     let total_uris = uris.len();
+    let mut dump = open_dump();
     for (uri_index, uri_string) in uris.iter().enumerate() {
         let Ok(uri) = Url::parse(uri_string) else {
             continue;
@@ -123,9 +181,14 @@ pub(crate) async fn run_resolution_accuracy(root: &Path) {
         // doesn't look silent/hung (matches `missing_import_poc`'s
         // streaming-output convention).
         eprintln!("[{}/{total_uris}] {relative_path}", uri_index + 1);
-        if let Some(has_parse_error) =
-            scan_file(&index, &uri, &source, &relative_path, &mut aggregator)
-        {
+        if let Some(has_parse_error) = scan_file(
+            &index,
+            &uri,
+            &source,
+            &relative_path,
+            &mut aggregator,
+            &mut dump,
+        ) {
             total_files += 1;
             if has_parse_error {
                 files_with_parse_errors += 1;
@@ -133,6 +196,7 @@ pub(crate) async fn run_resolution_accuracy(root: &Path) {
         }
     }
 
+    finish_dump(dump);
     print_report(total_files, files_with_parse_errors, &aggregator);
 }
 
@@ -218,6 +282,50 @@ fn print_report(
         eprintln!(
             "  {:>4}  {receiver}.{:<24} -> {} distinct locations",
             hot.count, hot.name, hot.distinct_locations
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tower_lsp::lsp_types::{Location, Position, Range, Url};
+
+    use crate::features::unresolved_symbol_diagnostics::{
+        ReferenceOutcome, ResolutionOutcome, SuccessTier,
+    };
+
+    use super::reference_record;
+
+    #[test]
+    fn reference_record_formats_one_tab_separated_line() {
+        let position = Position::new(3, 4);
+        let location = Location::new(
+            Url::parse("file:///a/B.kt").unwrap(),
+            Range::new(position, position),
+        );
+        let success = ReferenceOutcome {
+            name: "load".to_owned(),
+            receiver_type: Some("Repo".to_owned()),
+            line: 10,
+            col: 2,
+            outcome: ResolutionOutcome::Success {
+                tier: SuccessTier::CstResolved,
+                locations: vec![location],
+            },
+        };
+        assert_eq!(
+            reference_record("app/Main.kt", &success),
+            "app/Main.kt\t10\t2\tload\tRepo\tsuccess\tfile:///a/B.kt:3:4"
+        );
+
+        let gap = ReferenceOutcome {
+            receiver_type: None,
+            outcome: ResolutionOutcome::Gap,
+            ..success
+        };
+        assert_eq!(
+            reference_record("app/Main.kt", &gap),
+            "app/Main.kt\t10\t2\tload\t-\tgap\t-"
         );
     }
 }

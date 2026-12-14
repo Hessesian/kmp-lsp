@@ -771,3 +771,14 @@ fn named_lambda_param_dotted_type_arg_preserved() {
         );
     }
 }
+
+/// Copilot #361: a type with an unknown part is not worth a hint.
+#[test]
+fn no_hint_for_a_type_with_a_nested_unknown() {
+    let hints = hints_for(
+        "fun <T> use(x: Any) { val items = x as List<T & Any> }\n\
+         fun <T> all(x: Any) = x as List<T & Any>\n",
+    );
+    let labels: Vec<_> = hints.iter().map(|hint| &hint.label).collect();
+    assert!(labels.is_empty(), "{labels:?}");
+}

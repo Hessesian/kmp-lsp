@@ -11,6 +11,7 @@ mod gradle_cache;
 mod indexer;
 mod inlay_hints;
 mod jar_extract;
+mod kotlin_type;
 mod language;
 mod node_ext;
 mod parser;

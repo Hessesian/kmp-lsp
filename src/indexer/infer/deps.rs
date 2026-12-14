@@ -307,7 +307,7 @@ pub(crate) trait InferDeps {
 
     /// [`Self::find_method_return_type_for_type`] together with the file the
     /// return type was written in — the scope its type NAME must be resolved
-    /// against (see `ResolvedType::declaring_uri`). `uri` (the caller) when the
+    /// against (see `ResolvedType::declaring_uri_or`). `uri` (the caller) when the
     /// lookup does not report a file (a JAR or extension-registry answer).
     fn find_method_return_type_with_origin_for_type(
         &self,
