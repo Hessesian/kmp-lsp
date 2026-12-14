@@ -1161,6 +1161,83 @@ fn index_sources_jars_end_to_end_with_real_jar() {
     );
 }
 
+/// Cold (parse-miss) and warm (parse-cache-hit) indexing of the same
+/// sources JAR must agree on which symbols are indexed: contributions are
+/// built from the stripped resident copy on both paths, so
+/// private/internal members appear on neither and public/extension
+/// members on both.
+#[test]
+fn sources_jar_cold_and_warm_indexing_agree_on_visible_symbols() {
+    let tmpdir = tempfile::tempdir().unwrap();
+    write_sources_jar(
+        tmpdir.path(),
+        "com.example",
+        "e2e",
+        "1.0.0",
+        &[(
+            "com/example/e2e/Core.kt",
+            "package com.example.e2e\n\nclass PublicCore {\n    fun visibleFun(): Int = 1\n    private fun hiddenFun(): Int = 2\n    internal fun moduleFun(): Int = 3\n}\n\nfun String.libraryExt(): String = this\n",
+        )],
+    );
+    let cache_dir = tempfile::tempdir().unwrap();
+
+    let cold_indexer = idx();
+    let cold_total = crate::indexer::jar::index_sources_jars(
+        &cold_indexer,
+        Some(tmpdir.path()),
+        Some(cache_dir.path()),
+    );
+    let warm_indexer = idx();
+    let warm_total = crate::indexer::jar::index_sources_jars(
+        &warm_indexer,
+        Some(tmpdir.path()),
+        Some(cache_dir.path()),
+    );
+    assert!(cold_total > 0 && warm_total > 0);
+    assert_eq!(cold_total, warm_total);
+
+    for symbol_name in ["PublicCore", "visibleFun", "libraryExt"] {
+        assert!(
+            cold_indexer.definitions.contains_key(symbol_name),
+            "cold index must contain {symbol_name}"
+        );
+        assert!(
+            warm_indexer.definitions.contains_key(symbol_name),
+            "warm index must contain {symbol_name}"
+        );
+    }
+    for hidden_name in ["hiddenFun", "moduleFun"] {
+        assert!(
+            !cold_indexer.definitions.contains_key(hidden_name),
+            "cold index must exclude non-public {hidden_name} (stripped)"
+        );
+        assert!(
+            !warm_indexer.definitions.contains_key(hidden_name),
+            "warm index must exclude non-public {hidden_name} (stripped)"
+        );
+    }
+    assert!(cold_indexer
+        .qualified
+        .contains_key("com.example.e2e.PublicCore"));
+    assert!(warm_indexer
+        .qualified
+        .contains_key("com.example.e2e.PublicCore"));
+    for extensions_indexer in [&cold_indexer, &warm_indexer] {
+        let has_library_extension = extensions_indexer
+            .extension_by_receiver
+            .get("String")
+            .is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|extension| extension.name == "libraryExt")
+            });
+        assert!(
+            has_library_extension,
+            "libraryExt must be registered on String in both indexes"
+        );
+    }
+}
+
 // ============================================================================
 // Mocked-entry unit tests (fast — no I/O, no zip crate)
 // ============================================================================
@@ -1247,6 +1324,112 @@ fn sources_jar_auto_mount_indexes_kotlin_files() {
     assert!(
         indexer.is_library_uri(&core_loc.uri),
         "sources JAR entry URI should be in library_uris"
+    );
+}
+
+#[test]
+fn sources_jar_strips_lines_but_backfills_kdoc() {
+    let indexer = idx();
+    crate::indexer::jar::index_jar_entries(
+        &indexer,
+        mock_jar_entries(
+            "/home/test/.gradle/caches/lib-core-1.0.jar",
+            &[(
+                "com/example/lib/Greeter.kt",
+                "package com.example.lib\n\n/**\n * Greets the user.\n */\nfun greetUser(): String = \"hello\"\n",
+            )],
+        ),
+    );
+
+    let greet_locations: Vec<_> = indexer
+        .definitions
+        .get("greetUser")
+        .expect("greetUser should be indexed")
+        .clone();
+    let location = indexer.file_table.location(greet_locations[0]).unwrap();
+    let file_data = indexer
+        .files
+        .get(location.uri.as_str())
+        .expect("sources JAR file should be retained without source text");
+    assert!(
+        file_data.lines.is_empty(),
+        "sources JAR source text must be stripped from the resident copy"
+    );
+    let symbol = file_data
+        .symbols
+        .iter()
+        .find(|symbol| symbol.name == "greetUser")
+        .expect("greetUser symbol should be retained");
+    assert!(
+        symbol.doc().contains("Greets the user"),
+        "KDoc must be backfilled into the cold fields before stripping; got: {:?}",
+        symbol.doc()
+    );
+}
+
+#[test]
+fn sources_jar_scope_keeps_only_workspace_dependencies() {
+    let indexer = idx();
+    let kept_jar = std::path::PathBuf::from(
+        "/home/test/.gradle/caches/modules-2/files-2.1/com.example/lib-core/1.0.0/abc123/lib-core-1.0.0-sources.jar",
+    );
+    let dropped_jar = std::path::PathBuf::from(
+        "/home/test/.gradle/caches/modules-2/files-2.1/org.other/lib-other/2.0.0/def456/lib-other-2.0.0-sources.jar",
+    );
+
+    // No dependency data: keep everything (today's full scan).
+    let unscoped = crate::indexer::jar::scope_sources_jars_to_workspace(
+        &indexer,
+        vec![kept_jar.clone(), dropped_jar.clone()],
+    );
+    assert_eq!(
+        unscoped.len(),
+        2,
+        "empty dependency set must not filter any JAR"
+    );
+
+    // With dependency data: keep only the depended-on JAR.
+    {
+        let mut guard = indexer.module_dependencies.write().unwrap();
+        guard.insert(
+            std::path::PathBuf::from("/workspace/app"),
+            std::collections::HashSet::from([crate::gradle_cache::GradleMeta {
+                group: "com.example".to_owned(),
+                artifact: "lib-core".to_owned(),
+                version: "1.0.0".to_owned(),
+            }]),
+        );
+    }
+    let scoped = crate::indexer::jar::scope_sources_jars_to_workspace(
+        &indexer,
+        vec![kept_jar.clone(), dropped_jar],
+    );
+    assert_eq!(
+        scoped,
+        vec![kept_jar.clone()],
+        "only the workspace dependency's sources JAR must be kept"
+    );
+    // Older pinned version: the scan dedups to the highest CACHED version
+    // per (group, artifact) before filtering, so matching must ignore
+    // version — a workspace pinning lib-core 0.0.1 must still keep the
+    // cached 1.0.0 sources JAR for that artifact.
+    {
+        let mut guard = indexer.module_dependencies.write().unwrap();
+        guard.insert(
+            std::path::PathBuf::from("/workspace/app"),
+            std::collections::HashSet::from([crate::gradle_cache::GradleMeta {
+                group: "com.example".to_owned(),
+                artifact: "lib-core".to_owned(),
+                version: "0.0.1".to_owned(),
+            }]),
+        );
+    }
+    let scoped_older_version =
+        crate::indexer::jar::scope_sources_jars_to_workspace(&indexer, vec![kept_jar.clone()]);
+    assert_eq!(
+        scoped_older_version,
+        vec![kept_jar],
+        "version must not participate in scope matching (scan already deduped by group+artifact)"
     );
 }
 
@@ -2656,6 +2839,19 @@ fn one_entry_cache_map(
     map
 }
 
+/// [`one_entry_cache_map`] wrapped in an unbounded [`JarSymbolCache`] for
+/// the save-throttle tests below (the production budget is irrelevant to
+/// throttle accounting).
+fn one_entry_symbol_cache(
+    dir: &std::path::Path,
+    jar_file_name: &str,
+) -> crate::indexer::jar_cache::JarSymbolCache {
+    crate::indexer::jar_cache::JarSymbolCache::with_budget(
+        one_entry_cache_map(dir, jar_file_name),
+        usize::MAX,
+    )
+}
+
 fn save_calls() -> usize {
     crate::indexer::jar_cache::SAVE_JAR_CACHE_CALLS.with(|count| count.get())
 }
@@ -2672,10 +2868,10 @@ fn jar_cache_save_throttle_coalesces_saves_within_the_debounce_window() {
     let tmp = tempfile::tempdir().expect("tempdir");
     crate::indexer::test_helpers::with_xdg_cache(tmp.path(), || {
         let idx = crate::indexer::Indexer::new();
-        let map = one_entry_cache_map(tmp.path(), "lib-a.jar");
+        let cache = one_entry_symbol_cache(tmp.path(), "lib-a.jar");
 
         let before = save_calls();
-        crate::indexer::jar_cache::maybe_save_jar_cache_throttled(&idx, &map, 1);
+        crate::indexer::jar_cache::maybe_save_jar_cache_throttled(&idx, &cache, 1);
         assert_eq!(
             save_calls(),
             before + 1,
@@ -2684,7 +2880,7 @@ fn jar_cache_save_throttle_coalesces_saves_within_the_debounce_window() {
         );
 
         for _ in 0..5 {
-            crate::indexer::jar_cache::maybe_save_jar_cache_throttled(&idx, &map, 1);
+            crate::indexer::jar_cache::maybe_save_jar_cache_throttled(&idx, &cache, 1);
         }
         assert_eq!(
             save_calls(),
@@ -2700,16 +2896,16 @@ fn jar_cache_save_throttle_saves_when_enough_entries_accumulate() {
     let tmp = tempfile::tempdir().expect("tempdir");
     crate::indexer::test_helpers::with_xdg_cache(tmp.path(), || {
         let idx = crate::indexer::Indexer::new();
-        let map = one_entry_cache_map(tmp.path(), "lib-a.jar");
+        let cache = one_entry_symbol_cache(tmp.path(), "lib-a.jar");
 
-        crate::indexer::jar_cache::maybe_save_jar_cache_throttled(&idx, &map, 1);
+        crate::indexer::jar_cache::maybe_save_jar_cache_throttled(&idx, &cache, 1);
         let after_first = save_calls();
 
         // Accumulate to the pending limit inside the debounce window: the
         // throttle must flush rather than let an unbounded backlog build up.
         crate::indexer::jar_cache::maybe_save_jar_cache_throttled(
             &idx,
-            &map,
+            &cache,
             crate::indexer::jar_cache::JAR_CACHE_SAVE_PENDING_LIMIT,
         );
         assert_eq!(
@@ -2726,9 +2922,9 @@ fn jar_cache_save_throttle_saves_again_after_the_debounce_elapses() {
     let tmp = tempfile::tempdir().expect("tempdir");
     crate::indexer::test_helpers::with_xdg_cache(tmp.path(), || {
         let idx = crate::indexer::Indexer::new();
-        let map = one_entry_cache_map(tmp.path(), "lib-a.jar");
+        let cache = one_entry_symbol_cache(tmp.path(), "lib-a.jar");
 
-        crate::indexer::jar_cache::maybe_save_jar_cache_throttled(&idx, &map, 1);
+        crate::indexer::jar_cache::maybe_save_jar_cache_throttled(&idx, &cache, 1);
         let after_first = save_calls();
 
         // Rewind the recorded last-save instant past the debounce window —
@@ -2742,7 +2938,7 @@ fn jar_cache_save_throttle_saves_again_after_the_debounce_elapses() {
                 .checked_sub(crate::indexer::jar_cache::JAR_CACHE_SAVE_DEBOUNCE * 2);
         }
 
-        crate::indexer::jar_cache::maybe_save_jar_cache_throttled(&idx, &map, 1);
+        crate::indexer::jar_cache::maybe_save_jar_cache_throttled(&idx, &cache, 1);
         assert_eq!(
             save_calls(),
             after_first + 1,
@@ -2759,14 +2955,14 @@ fn flush_pending_jar_cache_save_persists_the_suppressed_tail() {
     let tmp = tempfile::tempdir().expect("tempdir");
     crate::indexer::test_helpers::with_xdg_cache(tmp.path(), || {
         let idx = crate::indexer::Indexer::new();
-        let map = one_entry_cache_map(tmp.path(), "lib-a.jar");
+        let cache = one_entry_symbol_cache(tmp.path(), "lib-a.jar");
 
-        crate::indexer::jar_cache::maybe_save_jar_cache_throttled(&idx, &map, 1);
+        crate::indexer::jar_cache::maybe_save_jar_cache_throttled(&idx, &cache, 1);
         // Second single entry: suppressed by the debounce, left pending.
-        crate::indexer::jar_cache::maybe_save_jar_cache_throttled(&idx, &map, 1);
+        crate::indexer::jar_cache::maybe_save_jar_cache_throttled(&idx, &cache, 1);
         *idx.jar_symbol_cache
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(map.clone());
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(cache);
 
         let before = save_calls();
         crate::indexer::jar_cache::flush_pending_jar_cache_save(&idx);
@@ -2783,6 +2979,218 @@ fn flush_pending_jar_cache_save_persists_the_suppressed_tail() {
             "a flush with nothing pending must be a no-op"
         );
     });
+}
+
+#[test]
+fn jar_symbol_cache_evicts_least_recently_used_over_budget() {
+    fn entry_with_long_symbol_name() -> crate::indexer::jar_cache::JarCacheEntry {
+        crate::indexer::jar_cache::JarCacheEntry {
+            mtime_secs: 0,
+            mtime_nanos: 0,
+            file_size: 0,
+            symbols: vec![make_sidecar_symbol(
+                &"x".repeat(4096),
+                "class",
+                "class X",
+                "",
+            )],
+        }
+    }
+
+    // Budget fits exactly one such entry (each is ~4.4 KB resident).
+    let mut cache = crate::indexer::jar_cache::JarSymbolCache::with_budget(
+        std::collections::HashMap::new(),
+        8192,
+    );
+    cache.insert("/jars/a.jar".to_owned(), entry_with_long_symbol_name());
+    cache.insert("/jars/b.jar".to_owned(), entry_with_long_symbol_name());
+    assert_eq!(cache.len(), 1, "second insert must evict the first entry");
+    assert!(
+        cache.get_mut("/jars/a.jar").is_none(),
+        "LRU entry a evicted"
+    );
+    assert!(
+        cache.get_mut("/jars/b.jar").is_some(),
+        "most-recent entry b retained"
+    );
+
+    // Re-inserting a evicts b; merging into an on-disk map still preserves
+    // b there — the on-disk file never shrinks.
+    cache.insert("/jars/a.jar".to_owned(), entry_with_long_symbol_name());
+    assert!(cache.get_mut("/jars/b.jar").is_none(), "b evicted by a");
+    let mut on_disk = std::collections::HashMap::new();
+    on_disk.insert("/jars/b.jar".to_owned(), entry_with_long_symbol_name());
+    cache.merge_into(&mut on_disk);
+    assert!(
+        on_disk.contains_key("/jars/a.jar") && on_disk.contains_key("/jars/b.jar"),
+        "merge must keep resident a and on-disk-only b"
+    );
+}
+
+#[test]
+fn materialized_cap_evicts_oldest_jar_tier2_but_keeps_tier1() {
+    let indexer = idx();
+    let jar_a_path = "/home/test/.gradle/caches/lib-a-1.0.jar";
+    let jar_b_path = "/home/test/.gradle/caches/lib-b-1.0.jar";
+    let jar_a_id = indexer.jar_table.intern(jar_a_path);
+    let jar_b_id = indexer.jar_table.intern(jar_b_path);
+    // Tier-1 manifest entries must survive Tier-2 eviction.
+    indexer
+        .jar_bare_names
+        .entry("AlphaType".to_owned())
+        .or_default()
+        .push(jar_a_id);
+    indexer
+        .jar_bare_names
+        .entry("BetaType".to_owned())
+        .or_default()
+        .push(jar_b_id);
+
+    let jar_a_symbols = vec![
+        make_sidecar_symbol("AlphaType", "class", "class com.example.AlphaType", ""),
+        make_sidecar_extension("alphaExt", "String", "fun String.alphaExt(): Unit"),
+    ];
+    populate_from_symbols(&indexer, jar_a_path.as_ref(), &jar_a_symbols);
+    populate_from_symbols(
+        &indexer,
+        jar_b_path.as_ref(),
+        &[make_sidecar_symbol(
+            "BetaType",
+            "class",
+            "class com.example.BetaType",
+            "",
+        )],
+    );
+    indexer.materialized.insert(jar_a_id);
+    indexer.materialized.insert(jar_b_id);
+    {
+        let mut recency = indexer
+            .materialized_recency
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        recency.push(jar_a_id);
+        recency.push(jar_b_id);
+    }
+    let jar_a_uri_str = format!("jar:file://{jar_a_path}");
+    let jar_b_uri_str = format!("jar:file://{jar_b_path}");
+    assert!(indexer.jar_files.contains_key(&jar_a_uri_str));
+    assert!(indexer.qualified.contains_key("com.example.AlphaType"));
+    assert!(
+        indexer
+            .extension_by_receiver
+            .get("String")
+            .is_some_and(|entries| entries.iter().any(|extension| extension.name == "alphaExt")),
+        "precondition: alphaExt registered before eviction"
+    );
+
+    crate::indexer::jar::enforce_materialized_cap(&indexer, 1);
+
+    // Oldest JAR (A) fully evicted from Tier 2…
+    assert!(!indexer.materialized.contains(&jar_a_id));
+    assert!(!indexer.jar_files.contains_key(&jar_a_uri_str));
+    assert!(indexer.jar_definitions.get("AlphaType").is_none());
+    assert!(!indexer.jar_symbol_packages.contains_key(&jar_a_uri_str));
+    assert!(
+        indexer.extension_by_receiver.get("String").is_none(),
+        "emptied extension receiver slot must be dropped"
+    );
+    assert!(!indexer.qualified.contains_key("com.example.AlphaType"));
+    assert!(
+        !indexer.is_library_uri(&Url::parse(&jar_a_uri_str).unwrap()),
+        "evicted JAR must leave library_uris"
+    );
+    // …while Tier 1 still knows A, and B is untouched.
+    assert!(
+        indexer
+            .jar_bare_names
+            .get("AlphaType")
+            .is_some_and(|candidates| candidates.contains(&jar_a_id)),
+        "Tier-1 bare-name entry for A must survive eviction"
+    );
+    assert!(indexer.materialized.contains(&jar_b_id));
+    assert!(indexer.jar_files.contains_key(&jar_b_uri_str));
+    assert!(indexer.qualified.contains_key("com.example.BetaType"));
+
+    // Re-materializing A restores its symbols intact.
+    populate_from_symbols(&indexer, jar_a_path.as_ref(), &jar_a_symbols);
+    indexer.materialized.insert(jar_a_id);
+    assert!(indexer.jar_files.contains_key(&jar_a_uri_str));
+    assert!(indexer.jar_definitions.get("AlphaType").is_some());
+    assert!(indexer.qualified.contains_key("com.example.AlphaType"));
+}
+
+/// Eviction recomputes qualified keys from stored `SymbolEntry`s, whose
+/// `container` is `None` exactly when the build-side FQN rule
+/// (`sym.top_level || sym.container.is_empty()`) chose the `pkg.name`
+/// form. Pin both forms end-to-end: a top-level function whose JVM
+/// container is non-empty must register (and evict) as `pkg.name`, and a
+/// member as `pkg.Container.name` — neither key may leak after eviction.
+#[test]
+fn tier2_eviction_removes_top_level_and_member_qualified_keys() {
+    let indexer = idx();
+    let jar_path = "/home/test/.gradle/caches/lib-fqn-1.0.jar";
+    let jar_id = indexer.jar_table.intern(jar_path);
+
+    let top_level_function = SidecarSymbol {
+        name: "topLevelFun".to_owned(),
+        kind: "fun".to_owned(),
+        container: "LibKt".to_owned(),
+        detail: "fun topLevelFun(): Unit".to_owned(),
+        doc: String::new(),
+        type_params: Vec::new(),
+        extension_receiver_type: String::new(),
+        trailing_lambda: false,
+        deprecated: false,
+        pkg: "com.example.fqn".to_owned(),
+        top_level: true,
+        supers: Vec::new(),
+    };
+    let mut member_function =
+        make_sidecar_symbol("memberFun", "fun", "fun memberFun(): Unit", "Outer");
+    member_function.pkg = "com.example.fqn".to_owned();
+    populate_from_symbols(
+        &indexer,
+        jar_path.as_ref(),
+        &[top_level_function, member_function],
+    );
+
+    assert!(indexer
+        .qualified
+        .contains_key("com.example.fqn.topLevelFun"));
+    assert!(
+        !indexer
+            .qualified
+            .contains_key("com.example.fqn.LibKt.topLevelFun"),
+        "top-level symbols register under pkg.name, not pkg.Container.name"
+    );
+    assert!(indexer
+        .qualified
+        .contains_key("com.example.fqn.Outer.memberFun"));
+
+    indexer.materialized.insert(jar_id);
+    indexer
+        .materialized_recency
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(jar_id);
+    crate::indexer::jar::enforce_materialized_cap(&indexer, 0);
+
+    assert!(
+        !indexer.materialized.contains(&jar_id),
+        "cap 0 must evict the only materialized JAR"
+    );
+    assert!(
+        !indexer
+            .qualified
+            .contains_key("com.example.fqn.topLevelFun"),
+        "top-level qualified key must not leak after eviction"
+    );
+    assert!(
+        !indexer
+            .qualified
+            .contains_key("com.example.fqn.Outer.memberFun"),
+        "member qualified key must not leak after eviction"
+    );
 }
 
 // ── workspace_has_jvm_sources (Gradle-cache scan gate) ──────────────────────

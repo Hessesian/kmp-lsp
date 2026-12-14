@@ -55,6 +55,12 @@ impl EnrichmentHandle {
         }
     }
 
+    /// True when a worker is actually receiving requests (not the noop
+    /// placeholder installed by `Indexer::new`).
+    pub(crate) fn is_active(&self) -> bool {
+        self.tx.is_some()
+    }
+
     /// Submit a symbol for background enrichment.
     ///
     /// Returns immediately. Duplicate/recently-failed symbols are silently skipped.

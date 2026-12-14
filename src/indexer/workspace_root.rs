@@ -28,7 +28,11 @@ impl WorkspaceRoot {
         }
     }
 
-    /// Set a new root and bump the generation.
+    /// Set the root, bumping the generation only when the path actually
+    /// changes. A same-root re-`set` (e.g. a shared-session second
+    /// `initialize` re-applying its config) must not invalidate scans
+    /// already in flight for that root; callers that need to supersede a
+    /// running scan use [`Self::bump_generation`] via `enqueue_scan`.
     ///
     /// Logs a warning and leaves both path and generation unchanged if the
     /// write lock is poisoned.
@@ -37,6 +41,9 @@ impl WorkspaceRoot {
             log::warn!("WorkspaceRoot: write lock poisoned, root not updated");
             return;
         };
+        if guard.as_deref() == Some(root.as_path()) {
+            return;
+        }
         *guard = Some(root);
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
@@ -63,5 +70,29 @@ impl WorkspaceRoot {
     /// (e.g. `ScanSession` which holds `&AtomicU64` across an async boundary).
     pub(crate) fn generation_atomic(&self) -> &AtomicU64 {
         &self.generation
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_root_set_does_not_bump_generation() {
+        let workspace_root = WorkspaceRoot::new();
+        workspace_root.set(PathBuf::from("/a"));
+        let generation_after_first_set = workspace_root.generation();
+        workspace_root.set(PathBuf::from("/a"));
+        assert_eq!(
+            workspace_root.generation(),
+            generation_after_first_set,
+            "re-setting the same root must not invalidate in-flight scans"
+        );
+        workspace_root.set(PathBuf::from("/b"));
+        assert_eq!(
+            workspace_root.generation(),
+            generation_after_first_set + 1,
+            "changing the root must bump the generation exactly once"
+        );
     }
 }

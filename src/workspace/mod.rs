@@ -27,6 +27,7 @@ pub(crate) mod contract;
 pub(crate) mod document_handler;
 pub(crate) mod event;
 pub(crate) mod file_change_handler;
+pub(crate) mod instance_lock;
 pub(crate) mod phase;
 pub(crate) mod scan_handler;
 pub(crate) mod scan_queue;

@@ -78,3 +78,30 @@ fn idle_when_no_pending_after_complete() {
     assert!(!q.is_in_progress());
     assert!(q.try_start().is_none(), "nothing pending");
 }
+
+#[test]
+fn completion_waiters_park_and_drain() {
+    let mut q = ScanQueue::new();
+    q.request(dummy_args("/a"));
+    q.try_start(); // scan in flight
+
+    let (tx1, mut rx1) = oneshot::channel::<()>();
+    let (tx2, mut rx2) = oneshot::channel::<()>();
+    q.park_completion_waiter(tx1);
+    q.park_completion_waiter(tx2);
+    assert_eq!(q.waiter_count(), 2);
+
+    // Waiters survive until explicitly drained (scan completion path).
+    assert!(matches!(
+        rx2.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    let waiters = q.take_completion_waiters();
+    assert_eq!(waiters.len(), 2);
+    assert_eq!(q.waiter_count(), 0);
+    for waiter in waiters {
+        let _ = waiter.send(());
+    }
+    assert!(matches!(rx1.try_recv(), Ok(())));
+    assert!(matches!(rx2.try_recv(), Ok(())));
+}

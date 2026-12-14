@@ -227,6 +227,12 @@ fn sig_step_jar(fn_name: &str, idx: &Indexer) -> Option<String> {
     None
 }
 
+/// Entry caps for the memoized signature lookups below. A miss recomputes,
+/// so clearing wholesale at the cap is correctness-neutral and keeps the
+/// long-session footprint bounded.
+const MAX_SIG_CACHE_ENTRIES: usize = 4096;
+const MAX_SIG_FAST_CACHE_ENTRIES: usize = 4096;
+
 /// Full signature lookup including rg + on-demand indexing.
 /// Used by hover and lambda type inference where latency is acceptable.
 pub(crate) fn find_fun_signature_full(fn_name: &str, idx: &Indexer, uri: &Url) -> Option<String> {
@@ -236,6 +242,9 @@ pub(crate) fn find_fun_signature_full(fn_name: &str, idx: &Indexer, uri: &Url) -
     }
     let result = find_fun_signature_full_uncached(fn_name, idx, uri);
     idx.sig_cache.insert(cache_key, result.clone());
+    if idx.sig_cache.len() > MAX_SIG_CACHE_ENTRIES {
+        idx.sig_cache.clear();
+    }
     result
 }
 
@@ -255,6 +264,9 @@ pub(crate) fn find_fun_params_text_fast(fn_name: &str, idx: &Indexer, uri: &Url)
     // requests, until the cache is invalidated on reindex).
     let result = find_fun_signature(fn_name, idx, uri);
     idx.sig_fast_cache.insert(key, result.clone());
+    if idx.sig_fast_cache.len() > MAX_SIG_FAST_CACHE_ENTRIES {
+        idx.sig_fast_cache.clear();
+    }
     result
 }
 

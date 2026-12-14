@@ -607,16 +607,26 @@ impl Indexer {
         // URI-string compare.
         let stale_id = self.file_table.intern(&uri);
         for name in &stale.definition_names {
+            let mut became_empty = false;
             if let Some(mut locs) = self.definitions.get_mut(name) {
                 locs.retain(|l| l.file != stale_id);
+                became_empty = locs.is_empty();
+            }
+            if became_empty {
+                self.definitions.remove(name);
             }
         }
         for key in &stale.qualified_keys {
             self.qualified.remove(key);
         }
         if let Some(ref pkg) = stale.package {
+            let mut became_empty = false;
             if let Some(mut file_ids) = self.packages.get_mut(pkg) {
                 file_ids.retain(|file_id| *file_id != stale_id);
+                became_empty = file_ids.is_empty();
+            }
+            if became_empty {
+                self.packages.remove(pkg);
             }
         }
         for mut entry in self.subtypes.iter_mut() {
@@ -624,6 +634,26 @@ impl Indexer {
         }
         for mut entry in self.extension_by_receiver.iter_mut() {
             entry.value_mut().retain(|e| e.file_uri != uri_str);
+        }
+        // Drop keys whose Vecs emptied out (collect first — never remove
+        // while holding a shard guard).
+        let emptied_subtype_keys: Vec<String> = self
+            .subtypes
+            .iter()
+            .filter(|entry| entry.value().is_empty())
+            .map(|entry| entry.key().clone())
+            .collect();
+        for subtype_key in emptied_subtype_keys {
+            self.subtypes.remove(&subtype_key);
+        }
+        let emptied_receiver_keys: Vec<String> = self
+            .extension_by_receiver
+            .iter()
+            .filter(|entry| entry.value().is_empty())
+            .map(|entry| entry.key().clone())
+            .collect();
+        for receiver_key in emptied_receiver_keys {
+            self.extension_by_receiver.remove(&receiver_key);
         }
     }
 

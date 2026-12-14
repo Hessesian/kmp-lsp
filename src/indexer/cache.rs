@@ -601,7 +601,7 @@ fn collect_library_entries(
 /// `data.lines` (e.g. `collect_params_from_line` in `infer/sig.rs`) silently
 /// return `None` for library symbols — this is acceptable since `SymbolEntry.params`
 /// and `detail` carry the same information for well-formed library classes.
-fn strip_library_file_data(data: &FileData) -> Arc<FileData> {
+pub(crate) fn strip_library_file_data(data: &FileData) -> Arc<FileData> {
     let mut filtered = (*data).clone();
     filtered
         .symbols

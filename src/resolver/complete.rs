@@ -2082,6 +2082,9 @@ impl<'a> BareCompletionWalk<'a> {
                 self.indexer
                     .this_ext_ancestor_cache
                     .insert(cache_key, std::sync::Arc::clone(&arc));
+                if self.indexer.this_ext_ancestor_cache.len() > 1024 {
+                    self.indexer.this_ext_ancestor_cache.clear();
+                }
                 arc
             });
 
@@ -2258,6 +2261,19 @@ fn symbols_from_uri_as_completions(indexer: &Indexer, file_uri: &str) -> Vec<Com
     indexer
         .completion_cache
         .insert(file_uri.to_string(), Arc::new(items.clone()));
+    // Bound the per-file cache: drop one arbitrary other entry when over
+    // cap (a miss simply rebuilds). Collect the key and drop the shard
+    // guard before removing — removing under an `iter()` guard deadlocks.
+    if indexer.completion_cache.len() > 256 {
+        let eviction_candidate_key = indexer
+            .completion_cache
+            .iter()
+            .next()
+            .map(|entry| entry.key().clone());
+        if let Some(eviction_candidate_key) = eviction_candidate_key {
+            indexer.completion_cache.remove(&eviction_candidate_key);
+        }
+    }
     items
 }
 

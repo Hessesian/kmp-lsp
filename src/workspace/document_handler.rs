@@ -141,14 +141,18 @@ impl DocumentHandler {
         file_change_handler.cancel_pending_reindex(&uri);
         self.indexer.remove_live_tree(&uri);
         self.indexer.remove_live_lines(&uri);
+        self.indexer.completion_cache.remove(uri.as_str());
         if let Some(client) = &self.client {
             client.publish_diagnostics(uri, Vec::new(), None).await;
         }
     }
 
     pub(crate) async fn handle_file_deleted(&self, uri: Url) {
+        self.indexer.remove_stale_for_uri(uri.as_str());
         self.indexer.remove_indexed_file(&uri);
         self.indexer.remove_live_tree(&uri);
+        self.indexer.remove_content_hash(&uri);
+        self.indexer.completion_cache.remove(uri.as_str());
         self.indexer.remove_live_lines(&uri);
         if let Some(client) = &self.client {
             client.publish_diagnostics(uri, Vec::new(), None).await;
