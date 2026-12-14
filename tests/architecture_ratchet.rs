@@ -82,6 +82,171 @@ const BYPASSES: &[Bypass] = &[
     },
 ];
 
+/// Type-string surgery, counted over all production source: a type is a
+/// `ResolvedType` (`src/kotlin_type.rs`), so ask it instead of reading its
+/// text. `kotlin_type.rs` (the one parser) and `str_ext.rs` are not counted.
+const LITERAL_PATTERNS: &[Bypass] = &[
+    Bypass {
+        pattern: "trim_matches('?')",
+        allowed: &[("src/detail_text.rs", 1)],
+    },
+    Bypass {
+        pattern: "trim_end_matches('?')",
+        allowed: &[("src/rg.rs", 2)],
+    },
+    Bypass {
+        pattern: "strip_suffix('?')",
+        allowed: &[],
+    },
+    Bypass {
+        pattern: "ends_with('?')",
+        allowed: &[
+            ("src/indexer/infer/chain.rs", 1),
+            ("src/indexer/lookup.rs", 1),
+        ],
+    },
+    Bypass {
+        pattern: "push('?')",
+        allowed: &[],
+    },
+    Bypass {
+        pattern: "}?\"",
+        allowed: &[("src/parser.rs", 1), ("src/resolver/infer_lines.rs", 1)],
+    },
+    Bypass {
+        pattern: "split('<')",
+        allowed: &[
+            ("src/features/hover.rs", 1),
+            ("src/indexer/infer/type_subst.rs", 1),
+            ("src/indexer/jar.rs", 1),
+            ("src/parser.rs", 1),
+            ("src/resolver/infer.rs", 2),
+        ],
+    },
+    Bypass {
+        pattern: "find('<')",
+        allowed: &[
+            ("src/detail_text.rs", 1),
+            ("src/indexer/html_md.rs", 1),
+            ("src/indexer/infer/chain.rs", 1),
+            ("src/indexer/infer/type_subst.rs", 1),
+            ("src/node_ext.rs", 1),
+            ("src/parser.rs", 1),
+            ("src/rg.rs", 1),
+        ],
+    },
+    Bypass {
+        pattern: "rfind('>')",
+        allowed: &[
+            ("src/detail_text.rs", 1),
+            ("src/indexer/infer/type_subst.rs", 1),
+        ],
+    },
+    Bypass {
+        pattern: "type_args_inner(",
+        allowed: &[("src/indexer/infer/type_subst.rs", 7)],
+    },
+    Bypass {
+        pattern: "split_top_level_commas(",
+        allowed: &[
+            ("src/indexer/infer/chain.rs", 1),
+            ("src/indexer/infer/type_subst.rs", 6),
+        ],
+    },
+    Bypass {
+        pattern: "apply_type_subst(",
+        allowed: &[
+            ("src/features/hover.rs", 1),
+            ("src/indexer/infer/chain.rs", 4),
+            ("src/indexer/infer/cst_lambda.rs", 1),
+            ("src/indexer/infer/expr_type.rs", 1),
+            ("src/indexer/infer/type_subst.rs", 2),
+            ("src/indexer/lookup.rs", 1),
+            ("src/indexer/resolution.rs", 2),
+            ("src/inlay_hints.rs", 1),
+            ("src/resolver/infer.rs", 1),
+        ],
+    },
+    Bypass {
+        pattern: "is_generic_param(",
+        allowed: &[
+            ("src/indexer/infer/chain.rs", 4),
+            ("src/indexer/infer/cst_lambda.rs", 4),
+            ("src/indexer/infer/it_this.rs", 1),
+            ("src/indexer/infer/type_subst.rs", 2),
+        ],
+    },
+    Bypass {
+        pattern: "build_ext_fn_type_subst(",
+        allowed: &[
+            ("src/indexer/infer/chain.rs", 1),
+            ("src/indexer/infer/cst_lambda.rs", 2),
+            ("src/indexer/infer/expr_type.rs", 1),
+            ("src/indexer/infer/type_subst.rs", 2),
+        ],
+    },
+    Bypass {
+        pattern: "build_type_arg_subst(",
+        allowed: &[
+            ("src/indexer/infer/chain.rs", 1),
+            ("src/indexer/infer/type_subst.rs", 2),
+            ("src/resolver/infer.rs", 1),
+        ],
+    },
+    Bypass {
+        pattern: "same_type_in_scopes(",
+        allowed: &[
+            ("src/indexer/infer/cst_lambda.rs", 2),
+            ("src/indexer/infer/deps.rs", 1),
+            ("src/indexer/infer/expr_type.rs", 2),
+            ("src/resolver/infer_deps.rs", 1),
+        ],
+    },
+    Bypass {
+        pattern: "names_type_in_scope(",
+        allowed: &[
+            ("src/indexer/infer/cst_lambda.rs", 1),
+            ("src/indexer/infer/deps.rs", 1),
+            ("src/indexer/infer/expr_type.rs", 2),
+            ("src/resolver/infer_deps.rs", 1),
+        ],
+    },
+    Bypass {
+        pattern: "\"->\"",
+        allowed: &[
+            ("src/indexer/infer/it_this.rs", 1),
+            ("src/indexer/infer/lambda.rs", 1),
+            ("src/indexer/scope.rs", 1),
+            ("src/resolver/infer_lines.rs", 1),
+            ("src/stdlib.rs", 1),
+        ],
+    },
+    Bypass {
+        pattern: "starts_with('(')",
+        allowed: &[
+            ("src/indexer/infer/lambda.rs", 2),
+            ("src/resolver/infer_lines.rs", 2),
+        ],
+    },
+    Bypass {
+        pattern: "strip_prefix(\"suspend",
+        allowed: &[("src/indexer/infer/lambda.rs", 1)],
+    },
+    Bypass {
+        pattern: "starts_with('?')",
+        allowed: &[
+            ("src/detail_text.rs", 1),
+            ("src/resolver/infer_lines.rs", 1),
+        ],
+    },
+    Bypass {
+        pattern: "'?' =>",
+        allowed: &[],
+    },
+];
+
+const LITERAL_EXCLUDED: &[&str] = &["src/kotlin_type.rs", "src/str_ext.rs"];
+
 struct SourceFile {
     /// Path from the crate root, `/`-separated on every platform.
     relative_path: String,
@@ -107,14 +272,14 @@ fn relative_path(crate_root: &Path, path: &Path) -> String {
     segments.join("/")
 }
 
-fn feature_sources() -> Vec<SourceFile> {
+fn sources_under(roots: &[&str]) -> Vec<SourceFile> {
     let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut pending: Vec<PathBuf> = Vec::new();
-    for root in FEATURE_ROOTS {
+    for root in roots {
         let root_path = crate_root.join(root);
         assert!(
             root_path.exists(),
-            "feature root `{root}` no longer exists — update FEATURE_ROOTS so it stays scanned"
+            "scanned root `{root}` no longer exists — update the ratchet so it stays scanned"
         );
         pending.push(root_path);
     }
@@ -178,7 +343,7 @@ fn drift_of(bypass: &Bypass, sources: &[SourceFile]) -> Vec<String> {
 
 #[test]
 fn feature_code_gains_no_new_resolver_bypasses() {
-    let sources = feature_sources();
+    let sources = sources_under(FEATURE_ROOTS);
     let drift: Vec<String> = BYPASSES
         .iter()
         .flat_map(|bypass| drift_of(bypass, &sources))
@@ -187,6 +352,23 @@ fn feature_code_gains_no_new_resolver_bypasses() {
         drift.is_empty(),
         "feature code drifted from the bypass baselines in tests/architecture_ratchet.rs.\n\
          More than baseline: ask `CstQuery` or the `Resolver` trait instead of reaching in.\n\
+         Fewer than baseline: lower the baseline to the new count.\n\n{}",
+        drift.join("\n")
+    );
+}
+
+#[test]
+fn production_code_gains_no_new_type_string_surgery() {
+    let mut sources = sources_under(&["src"]);
+    sources.retain(|source| !LITERAL_EXCLUDED.contains(&source.relative_path.as_str()));
+    let drift: Vec<String> = LITERAL_PATTERNS
+        .iter()
+        .flat_map(|bypass| drift_of(bypass, &sources))
+        .collect();
+    assert!(
+        drift.is_empty(),
+        "type-string literals drifted from the baselines in tests/architecture_ratchet.rs.\n\
+         More than baseline: use `ResolvedType` instead of reading the type's text.\n\
          Fewer than baseline: lower the baseline to the new count.\n\n{}",
         drift.join("\n")
     );
