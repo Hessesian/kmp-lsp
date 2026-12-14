@@ -66,7 +66,7 @@ impl Fixture {
 
 /// Pins Copilot #338·6223
 #[test]
-fn parenthesized_nullable_elvis_operand_stays_nullable() {
+fn parenthesized_nullable_elvis_right_side_stays_nullable() {
     let fixture = Fixture::new(
         "class Apple\n\
          fun use(left: Apple?, right: Apple?) { val item = left ?: (right); item }\n",
@@ -113,7 +113,7 @@ fn safe_cast_to_receiver_function_parenthesises() {
 
 /// Pins Copilot #339·8173
 #[test]
-fn qualified_and_projected_iterables_type_their_element() {
+fn qualified_or_projected_iterables_type_their_element() {
     let cases = [
         ("kotlin.collections.List<Apple>", "Apple"),
         ("List<app.Apple>", "app.Apple"),

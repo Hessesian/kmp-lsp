@@ -121,7 +121,7 @@ fn read_argument_respects_projection() {
 }
 
 #[test]
-fn bare_drops_arguments_and_null() {
+fn bare_keeps_only_the_head() {
     let bare = lower("kotlin.collections.List<Apple>?").bare().unwrap();
     assert_eq!(bare.to_string(), "kotlin.collections.List");
     assert!(lower("(Int) -> Unit").bare().is_none());
@@ -141,7 +141,7 @@ fn unparseable_declaration_text_displays_as_written() {
 }
 
 #[test]
-fn syntax_and_text_lowerings_agree() {
+fn both_lowerings_agree() {
     let file = file();
     let scope = TypeScope {
         file: &file,
