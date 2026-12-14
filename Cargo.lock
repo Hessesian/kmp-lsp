@@ -147,9 +147,9 @@ dependencies = [
 
 [[package]]
 name = "brokk-tree-sitter-kotlin"
-version = "0.4.0"
+version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "026d0000e970e184e93236c12c2ce899828b3aae6a97f4741858ae4b498611bd"
+checksum = "30ed8e6c8f33d519102c7361272b64da384d49e21ec3ffc80c65234cd9f15ccd"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -204,9 +204,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.2.62"
+version = "1.2.56"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1dce859f0832a7d088c4f1119888ab94ef4b5d6795d1ce05afb7fe159d79f98"
+checksum = "aebf35691d1bfb0ac386a69bac2fde4dd276fb618cf8bf4f5318fe285e821bb2"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
