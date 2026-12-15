@@ -491,3 +491,31 @@ fn inherited_generic_getter_is_not_typed_from_the_supertype_file() {
     let fixture = Fixture::beside(&[("/lib/Base.kt", library)], caller);
     assert_eq!(fixture.local_type("item", 1), None);
 }
+
+/// A JAR's type names carry no package or imports: a class name only one
+/// indexed declaration has is that class, and two make it unclear.
+#[test]
+fn a_name_in_a_jar_scope_means_the_one_indexed_class_of_that_name() {
+    let indexer = indexed(&[("/app/Filter.kt", "package app\nenum class Filter { A }\n")]);
+    let jar = Url::parse("jar:file:///libs/lib.jar").unwrap();
+    assert_eq!(
+        indexer.class_identity("Filter", &jar),
+        Some(ClassIdentity::new("app", "Filter"))
+    );
+    indexer.index_content(
+        &file_url("/other/Filter.kt"),
+        "package other\nclass Filter\n",
+    );
+    assert_eq!(indexer.class_identity("Filter", &jar), None);
+}
+
+/// No workspace class can shadow a built-in in a JAR.
+#[test]
+fn a_builtin_name_in_a_jar_scope_is_the_builtin() {
+    let indexer = indexed(&[("/app/List.kt", "package app\nclass List\n")]);
+    let jar = Url::parse("jar:file:///libs/lib.jar").unwrap();
+    assert_eq!(
+        indexer.class_identity("List", &jar),
+        Some(ClassIdentity::new("kotlin.collections", "List"))
+    );
+}

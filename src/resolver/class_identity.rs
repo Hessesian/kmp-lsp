@@ -35,6 +35,10 @@ pub(crate) fn class_identity(
     written: &str,
     scope: &Url,
 ) -> Option<ClassIdentity> {
+    let jar_builtin = scope.scheme() != "file" && builtin_identity(written).is_some();
+    if jar_builtin {
+        return builtin_identity(written);
+    }
     match visible_class(indexer, written, scope) {
         Visible::OneClass(identity) => Some(identity),
         Visible::Unclear => None,
@@ -42,12 +46,18 @@ pub(crate) fn class_identity(
     }
 }
 
-/// A bare root must be in scope at `scope`: the type-path walk also falls back
-/// to names that file cannot see.
+/// A bare root must be in scope at a source file: the type-path walk also
+/// falls back to names that file cannot see. A JAR has no imports to check, so
+/// its names keep that fallback, which answers only for a name one indexed
+/// class has.
 fn visible_class(indexer: &Indexer, written: &str, scope: &Url) -> Visible {
     let root = written.split('.').next().unwrap_or(written);
     let is_package_qualified = root.starts_with_lowercase();
-    if !is_package_qualified && resolve_symbol_scoped_only(indexer, root, scope).is_empty() {
+    let has_imports = scope.scheme() == "file";
+    if has_imports
+        && !is_package_qualified
+        && resolve_symbol_scoped_only(indexer, root, scope).is_empty()
+    {
         return Visible::Nothing;
     }
     let mut declarations =
