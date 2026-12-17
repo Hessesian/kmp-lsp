@@ -5,7 +5,7 @@ Before launching the extension from a checkout (F5 or `--extensionDevelopmentPat
 
 ```sh
 cd contrib/vscode
-npm ci   # or npm install
+npm install
 npm run build   # `npm run watch` rebuilds on change
 ```
 
