@@ -643,3 +643,14 @@ fn local_of_a_literal_keeps_its_builtin_identity_beside_a_user_class() {
     );
     assert_eq!(fixture.local_type("item", 1).as_deref(), Some("String"));
 }
+
+/// Copilot #362: an arithmetic result on a user class is resolved in the file,
+/// not assumed to be the kotlin built-in.
+#[test]
+fn user_string_plus_agrees_with_the_user_string() {
+    let fixture = Fixture::beside(
+        &[("/app/String.kt", "package app\nclass String { operator fun plus(other: String): String = this }\n")],
+        "package app\nfun use(flag: Boolean, left: String, right: String) { val item = if (flag) left + right else left; item }\n",
+    );
+    assert_eq!(fixture.local_type("item", 1).as_deref(), Some("String"));
+}

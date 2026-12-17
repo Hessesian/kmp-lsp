@@ -168,8 +168,10 @@ fn infer_expr_type_at_depth(
             infer_range_expr_type(node, bytes, deps, uri, depth).map(named)
         }
         k if k == KIND_ADDITIVE_EXPR || k == KIND_MULTIPLICATIVE_EXPR => {
+            // Operands are read by spelling, so a user `operator plus` may
+            // return a same-named class: the result is resolved in this file.
             infer_arithmetic_expr_type(node, bytes, deps, uri, depth)
-                .map(|type_name| named(&type_name))
+                .map(|type_name| ResolvedType::named(&type_name, uri))
         }
         k if k == KIND_PARENTHESIZED_EXPR => {
             infer_parenthesized_expr_type(node, bytes, deps, uri, depth)
