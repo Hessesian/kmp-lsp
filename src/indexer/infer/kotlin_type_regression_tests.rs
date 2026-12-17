@@ -666,3 +666,15 @@ fn literal_arithmetic_keeps_its_builtin_identity_beside_a_user_class() {
     assert_eq!(fixture.local_type("text", 1).as_deref(), Some("String"));
     assert_eq!(fixture.local_type("number", 1).as_deref(), Some("Int"));
 }
+
+/// Copilot #362: a long left-associated chain of additions is inferred in
+/// linear work, not exponential.
+#[test]
+fn long_literal_addition_chain_is_inferred_quickly() {
+    let chain = vec!["1"; 24].join(" + ");
+    let source = format!("fun use() {{ val total = {chain}; total }}\n");
+    let started = std::time::Instant::now();
+    let fixture = Fixture::beside(&[], &source);
+    assert_eq!(fixture.local_type("total", 1).as_deref(), Some("Int"));
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+}

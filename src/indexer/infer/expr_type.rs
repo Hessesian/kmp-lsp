@@ -168,13 +168,7 @@ fn infer_expr_type_at_depth(
             infer_range_expr_type(node, bytes, deps, uri, depth).map(named)
         }
         k if k == KIND_ADDITIVE_EXPR || k == KIND_MULTIPLICATIVE_EXPR => {
-            let result = infer_arithmetic_expr_type(node, bytes, deps, uri, depth)?;
-            let on_builtins = arithmetic_operands_are_intrinsic(node, bytes, deps, uri, depth);
-            Some(if on_builtins {
-                ResolvedType::intrinsic(&result, uri)
-            } else {
-                ResolvedType::named(&result, uri)
-            })
+            infer_arithmetic_expr_type(node, bytes, deps, uri, depth)
         }
         k if k == KIND_PARENTHESIZED_EXPR => {
             infer_parenthesized_expr_type(node, bytes, deps, uri, depth)
@@ -1169,15 +1163,31 @@ fn infer_arithmetic_expr_type<D: InferDeps>(
     deps: &D,
     uri: &Url,
     depth: usize,
-) -> Option<String> {
+) -> Option<ResolvedType> {
     let lhs = node.child(0)?;
     let op = node.child(1)?.utf8_text(bytes).ok()?;
     let rhs = node.child(2)?;
-    let lhs_ty = infer_expr_type_at_depth(lhs, bytes, deps, uri, depth + 1)?.to_string();
+    let lhs_type = infer_expr_type_at_depth(lhs, bytes, deps, uri, depth + 1)?;
+    let rhs_type = infer_expr_type_at_depth(rhs, bytes, deps, uri, depth + 1);
+    // Operands are read by spelling, and a user `operator plus` may return a
+    // same-named class: only operands with a fixed built-in identity make the
+    // result built-in, otherwise it is resolved in this file.
+    let on_intrinsics = lhs_type.is_intrinsic()
+        && rhs_type
+            .as_ref()
+            .is_some_and(|operand| operand.is_intrinsic());
+    let result = |type_name: &str| {
+        if on_intrinsics {
+            ResolvedType::intrinsic(type_name, uri)
+        } else {
+            ResolvedType::named(type_name, uri)
+        }
+    };
+    let lhs_ty = lhs_type.to_string();
     if op == "+" && lhs_ty == "String" {
-        return Some("String".to_owned());
+        return Some(result("String"));
     }
-    let rhs_ty = infer_expr_type_at_depth(rhs, bytes, deps, uri, depth + 1)?.to_string();
+    let rhs_ty = rhs_type?.to_string();
     let lhs_rank = numeric_rank(&lhs_ty)?;
     let rhs_rank = numeric_rank(&rhs_ty)?;
     // Kotlin has no same-rank arithmetic overload for `Byte`/`Short`: unlike
@@ -1187,27 +1197,13 @@ fn infer_arithmetic_expr_type<D: InferDeps>(
     // operand outranks `Byte`/`Short`, the result promotes to `Int` rather than
     // staying at the narrower operand type.
     if lhs_rank == 0 && rhs_rank == 0 {
-        return Some("Int".to_owned());
+        return Some(result("Int"));
     }
-    Some(if lhs_rank >= rhs_rank { lhs_ty } else { rhs_ty })
-}
-
-/// Whether the operands carry a fixed built-in identity, so the result does
-/// too. Operands are otherwise read by spelling, and a user `operator plus`
-/// may return a same-named class, which the result must then be resolved as.
-fn arithmetic_operands_are_intrinsic<D: InferDeps>(
-    node: Node<'_>,
-    bytes: &[u8],
-    deps: &D,
-    uri: &Url,
-    depth: usize,
-) -> bool {
-    let is_intrinsic = |operand: Option<Node<'_>>| {
-        operand
-            .and_then(|operand| infer_expr_type_at_depth(operand, bytes, deps, uri, depth + 1))
-            .is_some_and(|resolved| resolved.is_intrinsic())
-    };
-    is_intrinsic(node.child(0)) && is_intrinsic(node.child(2))
+    Some(result(if lhs_rank >= rhs_rank {
+        &lhs_ty
+    } else {
+        &rhs_ty
+    }))
 }
 
 #[cfg(test)]
