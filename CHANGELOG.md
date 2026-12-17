@@ -2,13 +2,22 @@
 
 ## Unreleased
 
+## 0.28.0
+
 ### Features
 
 - **`sourceJarPatterns` (`workspace.json`) scopes the Gradle sources-JAR crawl** — substring filters on `group.artifact`, so a workspace only parses the libraries it uses instead of every project's jars in the global cache (a full-cache warmup plateaued at ~3.4GB RSS in measurement). Absent means unscoped; only the sources pass is scoped, the compiled-JAR manifest stays global.
+- **`project(":name").projectDir` relocation is honoured** — a module that `settings.gradle(.kts)` moves to another directory is now found where Gradle puts it, instead of under its default path.
+- **Receiver and expression typing is deeper** — locals, `when` subjects, elvis (`?:`), `by` delegates, operator extensions, expression-body returns and generic receivers kept through field and method hops now carry a type, and an inferred receiver's type name is resolved in the file that wrote it. Member-reference recall on a real ~13k-file Android monorepo rose from 92.1% to 93.1% over these changes.
 
 ### Bug fixes
 
 - **Missing-import no longer flags Kotlin stdlib top-level functions** — `lazy`, `repeat`, `with` (and fellow `kotlin.*`/`kotlin.io.*`/`kotlin.collections.*` callables: scope functions, `TODO`/`error`/`check`/`require`, `println`, collection/array builders) were flagged whenever no stdlib JAR/sources were indexed to confirm their package while a same-named workspace declaration made them look "importable" — exactly the lean-Gradle-home setup. They are now exempt as a language fact (no import is ever needed), mirroring the existing hardcoded default-import *type* list.
+- **Completion no longer adds a redundant import for default-imported classes** — completing `@Supp` offered `kotlin.Suppress` with an `import kotlin.Suppress` edit and ranked it among unrelated `Suppress` classes; a Kotlin file now gets no edit and a better rank for them (unless an explicit or star import supplies a same-named class). Java files keep the import.
+- **No arity warning for constructor calls of compiled-JAR classes** whose parameters the index cannot read.
+- **Annotated function types parse** — `@Composable () -> Unit`-shaped types no longer produce a syntax error (grammar bump to `brokk-tree-sitter-kotlin` 0.4.9).
+- **File and JAR indexing order is deterministic**, so the same workspace no longer resolves an ambiguous name differently from one run to the next.
+- **A local, a `when` subject and an identifier are typed from the declaration that binds them at that point**, not from a same-named declaration elsewhere in the file.
 
 ## 0.27.0
 
