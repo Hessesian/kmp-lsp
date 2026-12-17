@@ -654,3 +654,15 @@ fn user_string_plus_agrees_with_the_user_string() {
     );
     assert_eq!(fixture.local_type("item", 1).as_deref(), Some("String"));
 }
+
+/// Copilot #362: arithmetic on literals keeps the built-in identity beside a
+/// user class of the same name.
+#[test]
+fn literal_arithmetic_keeps_its_builtin_identity_beside_a_user_class() {
+    let fixture = Fixture::beside(
+        &[("/app/Types.kt", "package app\nclass String\nclass Int\n")],
+        "package app\nfun use(flag: Boolean) {\n    val text = if (flag) \"a\" + \"b\" else \"c\"\n    val number = if (flag) 1 + 2 else 3\n    text\n    number\n}\n",
+    );
+    assert_eq!(fixture.local_type("text", 1).as_deref(), Some("String"));
+    assert_eq!(fixture.local_type("number", 1).as_deref(), Some("Int"));
+}

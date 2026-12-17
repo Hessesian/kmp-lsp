@@ -168,10 +168,13 @@ fn infer_expr_type_at_depth(
             infer_range_expr_type(node, bytes, deps, uri, depth).map(named)
         }
         k if k == KIND_ADDITIVE_EXPR || k == KIND_MULTIPLICATIVE_EXPR => {
-            // Operands are read by spelling, so a user `operator plus` may
-            // return a same-named class: the result is resolved in this file.
-            infer_arithmetic_expr_type(node, bytes, deps, uri, depth)
-                .map(|type_name| ResolvedType::named(&type_name, uri))
+            let result = infer_arithmetic_expr_type(node, bytes, deps, uri, depth)?;
+            let on_builtins = arithmetic_operands_are_intrinsic(node, bytes, deps, uri, depth);
+            Some(if on_builtins {
+                ResolvedType::intrinsic(&result, uri)
+            } else {
+                ResolvedType::named(&result, uri)
+            })
         }
         k if k == KIND_PARENTHESIZED_EXPR => {
             infer_parenthesized_expr_type(node, bytes, deps, uri, depth)
@@ -1187,6 +1190,24 @@ fn infer_arithmetic_expr_type<D: InferDeps>(
         return Some("Int".to_owned());
     }
     Some(if lhs_rank >= rhs_rank { lhs_ty } else { rhs_ty })
+}
+
+/// Whether the operands carry a fixed built-in identity, so the result does
+/// too. Operands are otherwise read by spelling, and a user `operator plus`
+/// may return a same-named class, which the result must then be resolved as.
+fn arithmetic_operands_are_intrinsic<D: InferDeps>(
+    node: Node<'_>,
+    bytes: &[u8],
+    deps: &D,
+    uri: &Url,
+    depth: usize,
+) -> bool {
+    let is_intrinsic = |operand: Option<Node<'_>>| {
+        operand
+            .and_then(|operand| infer_expr_type_at_depth(operand, bytes, deps, uri, depth + 1))
+            .is_some_and(|resolved| resolved.is_intrinsic())
+    };
+    is_intrinsic(node.child(0)) && is_intrinsic(node.child(2))
 }
 
 #[cfg(test)]

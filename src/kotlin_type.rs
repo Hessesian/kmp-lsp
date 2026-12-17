@@ -290,6 +290,12 @@ impl ResolvedType {
         })
     }
 
+    /// Whether this is a `kotlin` built-in whose identity was fixed, not read
+    /// from a written name: a literal, or an operator result on literals.
+    pub(crate) fn is_intrinsic(&self) -> bool {
+        matches!(&self.head, TypeHead::Class { identity, .. } if identity.package == "kotlin")
+    }
+
     pub(crate) fn unknown() -> ResolvedType {
         Self::from_head(TypeHead::Unknown)
     }
