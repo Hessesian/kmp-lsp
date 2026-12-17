@@ -623,3 +623,23 @@ fn default_imported_stdlib_types_agree_across_files() {
         );
     }
 }
+
+/// Copilot #362: a range literal is a `kotlin.ranges` type.
+#[test]
+fn range_literal_agrees_with_a_declared_range() {
+    let fixture = Fixture::beside(
+        &[("/lib/R.kt", "package lib\nfun ranges(): IntRange = TODO()\n")],
+        "import lib.ranges\nfun use(flag: Boolean) { val item = if (flag) ranges() else 1..10; item }\n",
+    );
+    assert_eq!(fixture.local_type("item", 1).as_deref(), Some("IntRange"));
+}
+
+/// Copilot #362: a local typed from a literal keeps the built-in identity.
+#[test]
+fn local_of_a_literal_keeps_its_builtin_identity_beside_a_user_class() {
+    let fixture = Fixture::beside(
+        &[("/app/String.kt", "package app\nclass String\n")],
+        "package app\nfun use(flag: Boolean) { val text = \"x\"; val item = if (flag) text else \"y\"; item }\n",
+    );
+    assert_eq!(fixture.local_type("item", 1).as_deref(), Some("String"));
+}

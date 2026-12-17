@@ -278,11 +278,13 @@ impl ResolvedType {
         })
     }
 
-    /// A `kotlin` built-in a literal or an operator has, whatever the file
-    /// declares under that name.
+    /// A built-in a literal or an operator has, whatever the file declares
+    /// under that name.
     pub(crate) fn intrinsic(name: &str, scope: &Url) -> ResolvedType {
+        let is_range = name.ends_with("Range") || name.ends_with("Progression");
+        let package = if is_range { "kotlin.ranges" } else { "kotlin" };
         Self::from_head(TypeHead::Class {
-            identity: Box::new(ClassIdentity::new("kotlin", name)),
+            identity: Box::new(ClassIdentity::new(package, name)),
             written: TypePath(name.to_owned()),
             scope: scope.clone(),
         })
@@ -510,10 +512,11 @@ impl ResolvedType {
     /// The head alone, non-null and without arguments.
     pub(crate) fn bare(&self) -> Option<ResolvedType> {
         match &self.head {
-            TypeHead::Unresolved { written, scope } | TypeHead::Class { written, scope, .. } => {
+            TypeHead::Unresolved { written, scope } => {
                 let name = written.as_str().dotted_ident_prefix();
                 (!name.is_empty()).then(|| Self::named(&name, scope))
             }
+            TypeHead::Class { .. } => Some(Self::from_head(self.head.clone())),
             TypeHead::TypeParameter(_) => Some(Self::from_head(self.head.clone())),
             TypeHead::Function(_) | TypeHead::Unknown => None,
         }
