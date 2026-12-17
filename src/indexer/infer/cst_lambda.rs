@@ -910,7 +910,9 @@ fn type_parameter_bound_by_arguments(
     };
     let first = typed(&bound, &written_in);
     let arguments_agree = bindings.iter().all(|(concrete, binding_scope)| {
-        *concrete == bound && first.same_type(&typed(concrete, binding_scope)) == TypeEquality::Same
+        let candidate = typed(concrete, binding_scope);
+        first.same_type(&candidate) == TypeEquality::Same
+            && first.is_nullable() == candidate.is_nullable()
     });
     // The name is looked up from `uri`, so it must name the argument's own class there.
     let in_caller = typed(&bound, uri);

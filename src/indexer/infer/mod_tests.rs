@@ -1513,6 +1513,24 @@ fn lambda_parameter_bound_by_agreeing_arguments_is_that_type() {
     );
 }
 
+/// Copilot #362: `Box<Item>` and `Box<lib.Item>` name one class.
+#[test]
+fn lambda_parameter_bound_by_one_class_spelled_two_ways_is_that_class() {
+    let files = [
+        ("/lib/Item.kt", "package lib\nclass Item\n"),
+        (
+            "/app/Use.kt",
+            "package app\nimport lib.Item\nclass Box<T>\n\
+             fun <T> consume(first: Box<T>, second: Box<T>, content: (T) -> Unit) {}\n\
+             fun screen(left: Box<Item>, right: Box<lib.Item>) { consume(left, right) { model -> model } }\n",
+        ),
+    ];
+    assert_eq!(
+        identifier_type_in_workspace(&files, "/app/Use.kt", "model", 1).as_deref(),
+        Some("Item")
+    );
+}
+
 /// `ConfirmDataUseCase`: a property of a generic class read through a typed
 /// field (`Store<State>.currentState`).
 #[test]

@@ -35,7 +35,7 @@ pub(crate) fn class_identity(
     written: &str,
     scope: &Url,
 ) -> Option<ClassIdentity> {
-    let jar_builtin = scope.scheme() != "file" && builtin_identity(written).is_some();
+    let jar_builtin = !has_imports(indexer, scope) && builtin_identity(written).is_some();
     if jar_builtin {
         return builtin_identity(written);
     }
@@ -46,15 +46,20 @@ pub(crate) fn class_identity(
     }
 }
 
+/// Whether `scope` has imports to resolve against: a source file, or a sources
+/// JAR entry the index parsed. A compiled JAR has none.
+fn has_imports(indexer: &Indexer, scope: &Url) -> bool {
+    scope.scheme() == "file" || indexer.files.contains_key(scope.as_str())
+}
+
 /// A bare root must be in scope at a source file: the type-path walk also
-/// falls back to names that file cannot see. A JAR has no imports to check, so
-/// its names keep that fallback, which answers only for a name one indexed
-/// class has.
+/// falls back to names that file cannot see. A compiled JAR has no imports to
+/// check, so its names keep that fallback, which answers only for a name one
+/// indexed class has.
 fn visible_class(indexer: &Indexer, written: &str, scope: &Url) -> Visible {
     let root = written.split('.').next().unwrap_or(written);
     let is_package_qualified = root.starts_with_lowercase();
-    let has_imports = scope.scheme() == "file";
-    if has_imports
+    if has_imports(indexer, scope)
         && !is_package_qualified
         && resolve_symbol_scoped_only(indexer, root, scope).is_empty()
     {
@@ -102,6 +107,9 @@ fn nested_path(indexer: &Indexer, location: &Location) -> Option<String> {
     if let Some(jar) = indexer.jar_files.get(uri) {
         // A JAR symbol's line is its index, and it names one outer class.
         let symbol = jar.symbols.get(location.range.start.line as usize)?;
+        if !CLASS_LIKE.contains(&symbol.kind) {
+            return None;
+        }
         return Some(match &symbol.container {
             Some(container) if !container.is_empty() => format!("{container}.{}", symbol.name),
             _ => symbol.name.clone(),
@@ -109,6 +117,12 @@ fn nested_path(indexer: &Indexer, location: &Location) -> Option<String> {
     }
     let file = indexer.files.get(uri)?;
     let declaration = location.range.start;
+    let names_a_class = file.symbols.iter().any(|symbol| {
+        symbol.selection_range.start == declaration && CLASS_LIKE.contains(&symbol.kind)
+    });
+    if !names_a_class {
+        return None;
+    }
     let mut enclosing: Vec<_> = file
         .symbols
         .iter()

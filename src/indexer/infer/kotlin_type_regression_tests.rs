@@ -519,3 +519,32 @@ fn a_builtin_name_in_a_jar_scope_is_the_builtin() {
         Some(ClassIdentity::new("kotlin.collections", "List"))
     );
 }
+
+/// Copilot #362: a parsed sources JAR keeps its own declarations and imports
+/// in the index under a `jar:` URI.
+#[test]
+fn a_sources_jar_entrys_own_list_is_not_the_builtin() {
+    let jar_file = Url::parse("jar:file:///libs/lib-sources.jar!/lib/List.kt").unwrap();
+    let indexer = Indexer::new();
+    indexer.index_content(&jar_file, "package lib\nclass List\n");
+    assert_eq!(
+        indexer.class_identity("List", &jar_file),
+        Some(ClassIdentity::new("lib", "List"))
+    );
+}
+
+/// Copilot #362
+#[test]
+fn a_method_named_like_a_class_is_not_that_class() {
+    let indexer = indexed(&[
+        ("/lib/Apple.kt", "package lib\nclass Apple\n"),
+        (
+            "/app/Use.kt",
+            "package app\nimport lib.Apple\nclass Basket { fun Apple(): lib.Apple = TODO() }\n",
+        ),
+    ]);
+    assert_ne!(
+        identity(&indexer, "Apple", "/app/Use.kt"),
+        Some(ClassIdentity::new("app", "Basket"))
+    );
+}
