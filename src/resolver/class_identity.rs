@@ -70,6 +70,7 @@ fn visible_class(indexer: &Indexer, written: &str, scope: &Url) -> Visible {
     if is_package_qualified && declarations.is_empty() {
         declarations.extend(package_member(indexer, written));
     }
+    declarations.retain(|location| names_a_class(indexer, location));
     let mut identities = declarations
         .iter()
         .map(|location| declared_identity(indexer, location));
@@ -101,15 +102,29 @@ fn declared_identity(indexer: &Indexer, location: &Location) -> Option<ClassIden
     Some(ClassIdentity::new(&package, &path))
 }
 
+/// Whether the declaration at `location` is a class: a function or property of
+/// the same name does not shadow a class in a type position.
+fn names_a_class(indexer: &Indexer, location: &Location) -> bool {
+    let uri = location.uri.as_str();
+    if let Some(jar) = indexer.jar_files.get(uri) {
+        let symbol = jar.symbols.get(location.range.start.line as usize);
+        return symbol.is_some_and(|symbol| CLASS_LIKE.contains(&symbol.kind));
+    }
+    let Some(file) = indexer.files.get(uri) else {
+        return false;
+    };
+    let declaration = location.range.start;
+    file.symbols.iter().any(|symbol| {
+        symbol.selection_range.start == declaration && CLASS_LIKE.contains(&symbol.kind)
+    })
+}
+
 /// `Outer.Item` for the declaration at `location`.
 fn nested_path(indexer: &Indexer, location: &Location) -> Option<String> {
     let uri = location.uri.as_str();
     if let Some(jar) = indexer.jar_files.get(uri) {
         // A JAR symbol's line is its index, and it names one outer class.
         let symbol = jar.symbols.get(location.range.start.line as usize)?;
-        if !CLASS_LIKE.contains(&symbol.kind) {
-            return None;
-        }
         return Some(match &symbol.container {
             Some(container) if !container.is_empty() => format!("{container}.{}", symbol.name),
             _ => symbol.name.clone(),
@@ -117,12 +132,6 @@ fn nested_path(indexer: &Indexer, location: &Location) -> Option<String> {
     }
     let file = indexer.files.get(uri)?;
     let declaration = location.range.start;
-    let names_a_class = file.symbols.iter().any(|symbol| {
-        symbol.selection_range.start == declaration && CLASS_LIKE.contains(&symbol.kind)
-    });
-    if !names_a_class {
-        return None;
-    }
     let mut enclosing: Vec<_> = file
         .symbols
         .iter()
@@ -147,7 +156,8 @@ fn builtin_identity(written: &str) -> Option<ClassIdentity> {
 /// The package of a type visible without an import.
 pub(crate) fn builtin_package(name: &str) -> Option<&'static str> {
     Some(match name {
-        "Iterable"
+        "Collection"
+        | "Iterable"
         | "Iterator"
         | "List"
         | "ListIterator"
@@ -160,6 +170,10 @@ pub(crate) fn builtin_package(name: &str) -> Option<&'static str> {
         | "MutableMap"
         | "MutableSet"
         | "Set" => "kotlin.collections",
+        "Sequence" => "kotlin.sequences",
+        "Appendable" | "MatchResult" | "Regex" => "kotlin.text",
+        "CharProgression" | "CharRange" | "ClosedRange" | "IntProgression" | "IntRange"
+        | "LongProgression" | "LongRange" => "kotlin.ranges",
         "AutoCloseable"
         | "Class"
         | "Error"
@@ -175,10 +189,10 @@ pub(crate) fn builtin_package(name: &str) -> Option<&'static str> {
         | "Thread"
         | "UnsupportedOperationException" => "java.lang",
         "Any" | "Array" | "Boolean" | "BooleanArray" | "Byte" | "ByteArray" | "Char"
-        | "CharArray" | "CharSequence" | "Cloneable" | "Comparable" | "Double" | "DoubleArray"
-        | "Enum" | "Float" | "FloatArray" | "Int" | "IntArray" | "Long" | "LongArray"
-        | "Nothing" | "Number" | "Pair" | "Short" | "ShortArray" | "String" | "Throwable"
-        | "Triple" | "Unit" => "kotlin",
+        | "CharArray" | "CharSequence" | "Cloneable" | "Comparable" | "Comparator" | "Double"
+        | "DoubleArray" | "Enum" | "Float" | "FloatArray" | "Int" | "IntArray" | "Lazy"
+        | "Long" | "LongArray" | "Nothing" | "Number" | "Pair" | "Result" | "Short"
+        | "ShortArray" | "String" | "Throwable" | "Triple" | "Unit" => "kotlin",
         _ => return None,
     })
 }

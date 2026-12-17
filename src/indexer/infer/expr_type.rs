@@ -139,7 +139,7 @@ fn infer_expr_type_at_depth(
         crate::util::report_cst_depth_exceeded!("infer_expr_type_at_depth", node);
         return None;
     }
-    let named = |name: &str| ResolvedType::named(name, uri);
+    let named = |name: &str| ResolvedType::intrinsic(name, uri);
     match node.kind() {
         KIND_INTEGER_LITERAL => Some(named("Int")),
         KIND_LONG_LITERAL => Some(named("Long")),
@@ -752,8 +752,8 @@ fn infer_get_value_type(
     let value_type = member_get_value_type(&holder, &delegate_text, deps, &delegate_uri)
         .or_else(|| extension_get_value_type(&holder, &delegate_text, deps, uri))?;
     let substitutes_nothing = delegate_type.arguments().is_empty();
-    if substitutes_nothing && is_class(&identified(&value_type, deps)) {
-        return Some(value_type);
+    if substitutes_nothing {
+        return is_class(&identified(&value_type, deps)).then_some(value_type);
     }
     let (value_text, written_in) = with_origin(&value_type, uri);
     let in_caller = identified(&lower(&value_text, uri), deps);

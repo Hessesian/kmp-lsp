@@ -548,3 +548,78 @@ fn a_method_named_like_a_class_is_not_that_class() {
         Some(ClassIdentity::new("app", "Basket"))
     );
 }
+
+/// Copilot #362: a literal is a Kotlin `String` whatever the file declares.
+#[test]
+fn a_literal_is_not_typed_as_a_user_class_of_the_same_name() {
+    let fixture = Fixture::beside(
+        &[("/app/String.kt", "package app\nclass String\n")],
+        "package app\nfun use(left: app.String?) { val item = left ?: \"fallback\"; item }\n",
+    );
+    assert_eq!(fixture.local_type("item", 1), None);
+}
+
+/// Copilot #362: an unindexed imported getter return is not the caller's
+/// same-named class.
+#[test]
+fn unindexed_getter_return_is_not_the_callers_same_named_class() {
+    let library = "package lib\nimport external.Apple\n\
+        class Delegate { operator fun getValue(thisRef: Any?, property: Any?): Apple = TODO() }\n\
+        fun make(): Delegate = TODO()\n";
+    let caller = "package app\nimport lib.make\nclass Apple\n\
+        fun use() {\n    val item by make()\n    item\n}\n";
+    let fixture = Fixture::beside(&[("/lib/Delegate.kt", library)], caller);
+    assert_eq!(fixture.local_type("item", 1), None);
+}
+
+/// Copilot #362: a function named like a class does not shadow the class in a
+/// type position.
+#[test]
+fn a_function_named_like_a_builtin_does_not_hide_the_builtin() {
+    let library =
+        "package lib\nfun String(value: Int): String = TODO()\nfun first(): String = TODO()\n";
+    let caller = "package app\nimport lib.first\n\
+        fun use(flag: Boolean) { val item = if (flag) first() else \"x\"; item }\n";
+    let fixture = Fixture::beside(&[("/lib/Str.kt", library)], caller);
+    assert_eq!(fixture.local_type("item", 1).as_deref(), Some("String"));
+}
+
+/// Copilot #362: default-imported types beyond the first batch.
+#[test]
+fn default_imported_stdlib_types_agree_across_files() {
+    let files = [
+        (
+            "/one/One.kt",
+            "package one\nfun first(): Sequence<String> = TODO()\n",
+        ),
+        (
+            "/two/Two.kt",
+            "package two\nfun second(): Sequence<String> = TODO()\n",
+        ),
+    ];
+    let fixture = Fixture::beside(
+        &files,
+        "import one.first\nimport two.second\n\
+         fun use(flag: Boolean) { val item = if (flag) first() else second(); item }\n",
+    );
+    assert_eq!(
+        fixture.local_type("item", 1).as_deref(),
+        Some("Sequence<String>")
+    );
+    let indexer = Indexer::new();
+    for (name, package) in [
+        ("Collection", "kotlin.collections"),
+        ("Sequence", "kotlin.sequences"),
+        ("Lazy", "kotlin"),
+        ("Result", "kotlin"),
+        ("Regex", "kotlin.text"),
+        ("IntRange", "kotlin.ranges"),
+        ("Comparator", "kotlin"),
+    ] {
+        assert_eq!(
+            indexer.class_identity(name, &file_url("/none/Use.kt")),
+            Some(ClassIdentity::new(package, name)),
+            "{name}"
+        );
+    }
+}

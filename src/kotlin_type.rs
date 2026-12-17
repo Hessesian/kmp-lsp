@@ -278,6 +278,16 @@ impl ResolvedType {
         })
     }
 
+    /// A `kotlin` built-in a literal or an operator has, whatever the file
+    /// declares under that name.
+    pub(crate) fn intrinsic(name: &str, scope: &Url) -> ResolvedType {
+        Self::from_head(TypeHead::Class {
+            identity: Box::new(ClassIdentity::new("kotlin", name)),
+            written: TypePath(name.to_owned()),
+            scope: scope.clone(),
+        })
+    }
+
     pub(crate) fn unknown() -> ResolvedType {
         Self::from_head(TypeHead::Unknown)
     }
