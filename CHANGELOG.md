@@ -2,9 +2,14 @@
 
 ## Unreleased
 
+### Features
+
+- **`sourceJarPatterns` (`workspace.json`) scopes the Gradle sources-JAR crawl** — substring filters on `group.artifact`, so a workspace only parses the libraries it uses instead of every project's jars in the global cache (a full-cache warmup plateaued at ~3.4GB RSS in measurement). Absent means unscoped; only the sources pass is scoped, the compiled-JAR manifest stays global.
+
 ### Bug fixes
 
 - **Missing-import no longer flags Kotlin stdlib top-level functions** — `lazy`, `repeat`, `with` (and fellow `kotlin.*`/`kotlin.io.*`/`kotlin.collections.*` callables: scope functions, `TODO`/`error`/`check`/`require`, `println`, collection/array builders) were flagged whenever no stdlib JAR/sources were indexed to confirm their package while a same-named workspace declaration made them look "importable" — exactly the lean-Gradle-home setup. They are now exempt as a language fact (no import is ever needed), mirroring the existing hardcoded default-import *type* list.
+
 ## 0.27.0
 
 ### Features

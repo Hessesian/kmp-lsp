@@ -169,6 +169,19 @@ pub(crate) fn scan_gradle_jars_split(
     Vec<PathBuf>, /* compiled */
     Vec<PathBuf>, /* sources */
 ) {
+    scan_gradle_jars_scoped(gradle_home, &SourceJarScope::Unscoped)
+}
+
+/// [`scan_gradle_jars_split`] with the sources JARs limited to `scope` before
+/// the keep-the-highest-version rule, so a pattern can pin an older version.
+/// Compiled JARs are never scoped.
+fn scan_gradle_jars_scoped(
+    gradle_home: Option<&Path>,
+    scope: &SourceJarScope,
+) -> (
+    Vec<PathBuf>, /* compiled */
+    Vec<PathBuf>, /* sources */
+) {
     let search_root = gradle_cache_root(gradle_home);
 
     if !search_root.exists() {
@@ -195,13 +208,16 @@ pub(crate) fn scan_gradle_jars_split(
         if is_known_build_tooling_jar(&meta) {
             continue;
         }
-        let vk = version_key(&meta.version);
-        let key = (meta.group, meta.artifact);
         let is_sources = jar
             .file_name()
             .and_then(|n| n.to_str())
             .map(|n| n.contains("-sources") || n.contains("-javadoc"))
             .unwrap_or(false);
+        if is_sources && !scope.admits(&jar, &meta) {
+            continue;
+        }
+        let vk = version_key(&meta.version);
+        let key = (meta.group, meta.artifact);
 
         let best = if is_sources {
             &mut sources_best
@@ -307,9 +323,9 @@ pub(crate) fn wait_for_jvm_sources_gate(
     }
 }
 
-/// Scan for sources JARs only.
-fn scan_gradle_sources_jars(gradle_home: Option<&Path>) -> Vec<PathBuf> {
-    scan_gradle_jars_split(gradle_home).1
+/// Scan for sources JARs only, limited to `scope`.
+fn scan_gradle_sources_jars(gradle_home: Option<&Path>, scope: &SourceJarScope) -> Vec<PathBuf> {
+    scan_gradle_jars_scoped(gradle_home, scope).1
 }
 
 fn collect_all_jars(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -332,6 +348,68 @@ fn collect_all_jars(dir: &Path, out: &mut Vec<PathBuf>) {
 
 // ── Sources-JAR auto-mount ─────────────────────────────────────────────────────
 
+/// Which Gradle sources JARs a workspace parses (`sourceJarPatterns` in
+/// `workspace.json`). The global cache holds every project on the machine and
+/// parsing all of it costs gigabytes of RAM, while most workspaces touch a
+/// fraction.
+enum SourceJarScope {
+    /// No key (or no workspace root yet): every discovered JAR, as before.
+    Unscoped,
+    /// A key with patterns. An empty list admits nothing: the documented off
+    /// switch. Matching is substring on `group.artifact` (the convention of
+    /// `kmp-lsp extract-sources PATTERN…`), falling back to the full cache path
+    /// (compared with `/` separators on every platform) so version- or
+    /// file-pinned patterns also work.
+    Patterns {
+        patterns: Vec<String>,
+        normalized_path_patterns: Vec<String>,
+    },
+}
+
+impl SourceJarScope {
+    fn of_workspace(indexer: &crate::indexer::Indexer) -> SourceJarScope {
+        let Some(root) = indexer.workspace_root.get() else {
+            return SourceJarScope::Unscoped;
+        };
+        let Some(patterns) = crate::workspace_json::load_source_jar_patterns(&root) else {
+            return SourceJarScope::Unscoped;
+        };
+        // Path-fallback matching compares with `/` separators on every OS, so
+        // patterns copied from UNIX-style Gradle paths match on Windows too
+        // (and native-separator patterns are normalized the same way).
+        let normalized_path_patterns = patterns
+            .iter()
+            .map(|pattern| pattern.replace('\\', "/"))
+            .collect();
+        SourceJarScope::Patterns {
+            patterns,
+            normalized_path_patterns,
+        }
+    }
+
+    fn admits(&self, jar: &Path, meta: &crate::gradle_cache::GradleMeta) -> bool {
+        let SourceJarScope::Patterns {
+            patterns,
+            normalized_path_patterns,
+        } = self
+        else {
+            return true;
+        };
+        if patterns.is_empty() {
+            return false;
+        }
+        let qualified = format!("{}.{}", meta.group, meta.artifact);
+        let normalized_jar_path = jar.to_string_lossy().replace('\\', "/");
+        patterns
+            .iter()
+            .zip(normalized_path_patterns)
+            .any(|(pattern, normalized_path_pattern)| {
+                qualified.contains(pattern.as_str())
+                    || normalized_jar_path.contains(normalized_path_pattern.as_str())
+            })
+    }
+}
+
 /// Index *-sources.jar files from the Gradle cache by unpacking them
 /// in-memory and parsing each `.kt` / `.java` entry with tree-sitter.
 ///
@@ -350,7 +428,14 @@ pub(crate) fn index_sources_jars(
     gradle_home: Option<&Path>,
     cache_dir: Option<&Path>,
 ) -> usize {
-    let sources = scan_gradle_sources_jars(gradle_home);
+    let scope = SourceJarScope::of_workspace(indexer);
+    let sources = scan_gradle_sources_jars(gradle_home, &scope);
+    if let SourceJarScope::Patterns { patterns, .. } = &scope {
+        log::info!(
+            "jar: sourceJarPatterns kept {} sources JARs ({patterns:?})",
+            sources.len()
+        );
+    }
     if sources.is_empty() {
         log::debug!("jar: no sources JARs found in Gradle cache");
         return 0;
