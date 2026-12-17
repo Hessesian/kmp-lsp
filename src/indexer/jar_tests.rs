@@ -3426,6 +3426,46 @@ fn index_sources_jars_respects_workspace_source_jar_patterns() {
     );
 }
 
+/// A version-pinned pattern selects that version even when a newer one is
+/// cached: scoping applies before the keep-the-highest-version rule.
+#[test]
+fn source_jar_patterns_can_pin_an_older_cached_version() {
+    let gradle_home = tempfile::tempdir().unwrap();
+    for (version, class) in [("1.0.0", "Old"), ("2.0.0", "New")] {
+        write_sources_jar(
+            gradle_home.path(),
+            "com.example",
+            "keep",
+            version,
+            &[(
+                &format!("com/example/keep/{class}.kt"),
+                &format!("package com.example.keep\n\nclass {class}\n"),
+            )],
+        );
+    }
+    let workspace_root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        workspace_root.path().join("workspace.json"),
+        r#"{"sourceJarPatterns": ["keep-1.0.0-sources.jar"]}"#,
+    )
+    .unwrap();
+    let indexer = idx();
+    indexer
+        .workspace_root
+        .set(workspace_root.path().to_path_buf());
+    let cache_dir = tempfile::tempdir().unwrap();
+    crate::indexer::jar::index_sources_jars(
+        &indexer,
+        Some(gradle_home.path()),
+        Some(cache_dir.path()),
+    );
+    assert!(indexer.definitions.get("Old").is_some(), "pinned 1.0.0");
+    assert!(
+        indexer.definitions.get("New").is_none(),
+        "2.0.0 not selected"
+    );
+}
+
 /// An explicitly empty `sourceJarPatterns` list parses no sources JARs at
 /// all — the documented off switch for the crawl.
 #[test]
