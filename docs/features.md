@@ -259,7 +259,7 @@ Hover docs for these come from a sibling `*-sources.jar` when one is present nex
 }
 ```
 
-Absent means unscoped (previous behaviour); an explicitly empty list parses no sources JARs at all. Only the sources pass is scoped — the compiled-JAR manifest stays global (cheap). With a non-empty list, JARs outside the cache layout are always kept.
+Absent means unscoped (previous behaviour); an explicitly empty list parses no sources JARs at all. Only the sources pass is scoped — the compiled-JAR manifest stays global (cheap).
 
 **Manual override** via LSP config (for custom stubs or generated code):
 

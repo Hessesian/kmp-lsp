@@ -48,10 +48,8 @@ struct WorkspaceData {
     /// machine; parsing all of it costs gigabytes of RAM. When absent, every
     /// discovered sources JAR is indexed. When present, only JARs whose
     /// `group.artifact` (or full cache path) contains at least one pattern are
-    /// parsed — an empty list parses none, not even outside-layout JARs. With
-    /// a non-empty list, JARs outside the cache layout (unparseable
-    /// group/artifact) are always kept. Only the sources pass is scoped; the
-    /// compiled-JAR Tier-1 manifest stays global (cheap).
+    /// parsed — an empty list parses none. Only the sources pass is scoped;
+    /// the compiled-JAR Tier-1 manifest stays global (cheap).
     #[serde(default, rename = "sourceJarPatterns")]
     source_jar_patterns: Option<Vec<String>>,
 }

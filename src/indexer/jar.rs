@@ -213,7 +213,7 @@ fn scan_gradle_jars_scoped(
             .and_then(|n| n.to_str())
             .map(|n| n.contains("-sources") || n.contains("-javadoc"))
             .unwrap_or(false);
-        if is_sources && !scope.admits(&jar, Some(&meta)) {
+        if is_sources && !scope.admits(&jar, &meta) {
             continue;
         }
         let vk = version_key(&meta.version);
@@ -387,10 +387,7 @@ impl SourceJarScope {
         }
     }
 
-    /// A JAR outside the cache layout has no coordinates to judge, and
-    /// dropping it could only hide symbols, so it is admitted under any
-    /// non-empty pattern list.
-    fn admits(&self, jar: &Path, meta: Option<&crate::gradle_cache::GradleMeta>) -> bool {
+    fn admits(&self, jar: &Path, meta: &crate::gradle_cache::GradleMeta) -> bool {
         let SourceJarScope::Patterns {
             patterns,
             normalized_path_patterns,
@@ -401,9 +398,6 @@ impl SourceJarScope {
         if patterns.is_empty() {
             return false;
         }
-        let Some(meta) = meta else {
-            return true;
-        };
         let qualified = format!("{}.{}", meta.group, meta.artifact);
         let normalized_jar_path = jar.to_string_lossy().replace('\\', "/");
         patterns
