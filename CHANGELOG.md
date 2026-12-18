@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.28.1
+
+### Bug fixes
+
+- **Windows: the `kmp-jar-indexer.exe` next to the server is found** — the sidecar lookup used an extensionless name, so on Windows it was never launched and sources-JAR indexing was skipped (`null` go-to-definition on Java library methods). The lookup now appends the platform executable suffix (#367).
+
 ## 0.28.0
 
 ### Features
