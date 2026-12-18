@@ -77,6 +77,11 @@ pub(crate) struct SidecarHandle {
     stdout: Option<BufReader<ChildStdout>>,
 }
 
+/// Native sidecar path in `directory`; Windows needs the `.exe` suffix for `exists()`.
+fn native_binary_path(directory: &Path) -> std::path::PathBuf {
+    directory.join(format!("kmp-jar-indexer{}", std::env::consts::EXE_SUFFIX))
+}
+
 impl SidecarHandle {
     // These functions are called only from `#[cfg(not(test))]` code in indexer.rs,
     // so test builds flag them as unused. The allow is intentional.
@@ -93,7 +98,7 @@ impl SidecarHandle {
             .ok()
             .and_then(|p| p.parent().map(|d| d.to_owned()))?;
 
-        if let Some(handle) = Self::launch_native(&exe_dir.join("kmp-jar-indexer")) {
+        if let Some(handle) = Self::launch_native(&native_binary_path(&exe_dir)) {
             log::info!("sidecar: launched native kmp-jar-indexer");
             return Some(handle);
         }
@@ -106,7 +111,7 @@ impl SidecarHandle {
         // Fallback: check ~/.cargo/bin/ so debug builds (target/debug/) find an
         // already-installed sidecar without requiring a full `cargo install`.
         if let Some(cargo_bin) = crate::util::home_dir().map(|h| h.join(".cargo").join("bin")) {
-            if let Some(handle) = Self::launch_native(&cargo_bin.join("kmp-jar-indexer")) {
+            if let Some(handle) = Self::launch_native(&native_binary_path(&cargo_bin)) {
                 log::info!("sidecar: launched native kmp-jar-indexer from ~/.cargo/bin");
                 return Some(handle);
             }
@@ -231,4 +236,19 @@ fn find_java() -> Option<PathBuf> {
         return Some(PathBuf::from("java"));
     }
     None
+}
+
+#[cfg(test)]
+mod native_path_tests {
+    use super::*;
+
+    #[test]
+    fn native_binary_path_carries_platform_executable_suffix() {
+        let path = native_binary_path(Path::new("bin"));
+        let expected = format!("kmp-jar-indexer{}", std::env::consts::EXE_SUFFIX);
+        assert_eq!(path, Path::new("bin").join(expected));
+        if cfg!(windows) {
+            assert!(path.to_string_lossy().ends_with("kmp-jar-indexer.exe"));
+        }
+    }
 }
