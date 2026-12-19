@@ -1,5 +1,6 @@
 //! CST-backed lambda context helpers.
 
+use crate::kotlin_type::{ResolvedType, TypeEquality, TypeHead, TypeScope};
 use tower_lsp::lsp_types::Url;
 
 use crate::indexer::Indexer;
@@ -899,12 +900,24 @@ fn type_parameter_bound_by_arguments(
     let (bound, written_in) = bindings.first()?.clone();
     // Unrelated argument types would need a common supertype, and the same
     // spelling in two packages is two types.
+    let typed = |type_text: &str, scope: &Url| {
+        let scope = TypeScope {
+            file: scope,
+            type_parameters: &[],
+        };
+        let parsed = ResolvedType::from_declaration_text(type_text, &scope);
+        super::expr_type::identified(&parsed, deps)
+    };
+    let first = typed(&bound, &written_in);
     let arguments_agree = bindings.iter().all(|(concrete, binding_scope)| {
-        *concrete == bound && deps.same_type_in_scopes(&bound, &written_in, binding_scope)
+        let candidate = typed(concrete, binding_scope);
+        first.same_type(&candidate) == TypeEquality::Same
+            && first.is_nullable() == candidate.is_nullable()
     });
     // The name is looked up from `uri`, so it must name the argument's own class there.
-    let names_the_same_type =
-        deps.names_type_in_scope(&bound, uri) && deps.same_type_in_scopes(&bound, &written_in, uri);
+    let in_caller = typed(&bound, uri);
+    let names_the_same_type = matches!(in_caller.head(), TypeHead::Class { .. })
+        && first.same_type(&in_caller) == TypeEquality::Same;
     (arguments_agree && names_the_same_type).then_some(bound)
 }
 

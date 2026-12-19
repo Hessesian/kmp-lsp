@@ -3865,7 +3865,7 @@ fn every_builtin_type_names_a_type_in_scope() {
     idx.index_content(&caller, "package app\n");
     for builtin in crate::text_utils::KOTLIN_BUILTIN_TYPES {
         assert!(
-            idx.names_type_in_scope(builtin, &caller),
+            idx.class_identity(builtin, &caller).is_some(),
             "{builtin} is a builtin type"
         );
     }

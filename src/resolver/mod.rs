@@ -4,6 +4,7 @@
 
 pub(crate) mod api;
 pub(crate) mod call_signature;
+pub(crate) mod class_identity;
 pub(crate) mod complete;
 pub(crate) mod container;
 mod extension;

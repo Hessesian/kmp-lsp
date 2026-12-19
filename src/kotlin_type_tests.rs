@@ -4,7 +4,7 @@ use crate::indexer::live_tree::{lang_for_path, parse_live};
 use crate::node_ext::NodeExt as _;
 use crate::queries::KIND_VAR_DECL;
 
-use super::{is_function_type, ResolvedType, TypeHead, TypeScope};
+use super::{is_function_type, ClassIdentity, ResolvedType, TypeEquality, TypeHead, TypeScope};
 
 fn file() -> Url {
     Url::parse("file:///app/Main.kt").unwrap()
@@ -230,4 +230,110 @@ fn comments_do_not_break_the_syntax_lowering() {
         let lowered = ResolvedType::from_syntax(type_node, &document.bytes, &scope);
         assert_eq!(lowered.to_string(), expected, "{written}");
     }
+}
+
+/// Resolves `lib.Name`-style test names: a name written in `file` belongs to
+/// the package the file is named after, unless `written` carries its own.
+fn resolve_by_file(written: &str, scope: &Url) -> Option<ClassIdentity> {
+    if written.starts_with("Unindexed") {
+        return None;
+    }
+    let file_name = scope.path().trim_start_matches('/');
+    let package = file_name.split('/').next().unwrap_or("");
+    Some(ClassIdentity::new(package, written))
+}
+
+fn in_package(package: &str, text: &str) -> ResolvedType {
+    let file = Url::parse(&format!("file:///{package}/Main.kt")).unwrap();
+    ResolvedType::from_declaration_text(
+        text,
+        &TypeScope {
+            file: &file,
+            type_parameters: &["T".to_owned()],
+        },
+    )
+}
+
+fn identified(package: &str, text: &str) -> ResolvedType {
+    in_package(package, text).identified(&resolve_by_file)
+}
+
+#[test]
+fn same_type_compares_declarations_not_spelling() {
+    use TypeEquality::{Different, Same, Undetermined};
+    let cases = [
+        (identified("a", "Item"), identified("b", "Item"), Different),
+        (identified("a", "Item"), identified("a", "Item?"), Same),
+        (
+            identified("a", "List<Apple>"),
+            identified("a", "List<Banana>"),
+            Different,
+        ),
+        (
+            identified("a", "List<Apple>"),
+            identified("a", "List<Apple?>"),
+            Different,
+        ),
+        (
+            identified("a", "Map<T, *>"),
+            identified("a", "Map<T, *>"),
+            Same,
+        ),
+        (
+            identified("a", "(Item) -> Unit"),
+            identified("a", "(Item) -> Unit"),
+            Same,
+        ),
+        (
+            identified("a", "(Item) -> Unit"),
+            identified("a", "suspend (Item) -> Unit"),
+            Different,
+        ),
+        (
+            identified("a", "List<T & Any>"),
+            identified("a", "List<T & Any>"),
+            Undetermined,
+        ),
+        (
+            identified("a", "Unindexed"),
+            identified("a", "Unindexed"),
+            Same,
+        ),
+        (
+            identified("a", "Unindexed"),
+            identified("b", "Unindexed"),
+            Undetermined,
+        ),
+        (
+            identified("a", "Unindexed"),
+            identified("a", "Item"),
+            Undetermined,
+        ),
+    ];
+    for (left, right, expected) in cases {
+        assert_eq!(left.same_type(&right), expected, "{left} vs {right}");
+    }
+}
+
+#[test]
+fn join_widens_nullability_of_one_type() {
+    let apple = identified("a", "Apple");
+    assert_eq!(apple.join(&identified("a", "Apple?")).to_string(), "Apple?");
+    assert!(matches!(
+        apple.join(&identified("a", "Banana")).head(),
+        TypeHead::Unknown
+    ));
+}
+
+/// Every symbol of a JAR shares one URI, and its names have lost their
+/// packages: one spelling there is not one class.
+#[test]
+fn one_spelling_in_a_jar_is_not_one_class() {
+    let jar = Url::parse("jar:file:///libs/lib.jar").unwrap();
+    let scope = TypeScope {
+        file: &jar,
+        type_parameters: &[],
+    };
+    let item = ResolvedType::from_declaration_text("Unindexed", &scope);
+    assert_eq!(item.same_type(&item), TypeEquality::Undetermined);
 }

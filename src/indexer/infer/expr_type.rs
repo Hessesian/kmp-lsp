@@ -53,7 +53,7 @@ use super::deps::{CallShape, InferDeps, ReceiverCall};
 use super::lambda::LAMBDA_RESULT_FNS;
 use super::type_subst::build_ext_fn_type_subst;
 use crate::detail_text::ReturnNullability;
-use crate::kotlin_type::{ResolvedType, TypeHead, TypeScope};
+use crate::kotlin_type::{ResolvedType, TypeEquality, TypeHead, TypeScope};
 
 // ─── public API ───────────────────────────────────────────────────────────────
 
@@ -139,7 +139,7 @@ fn infer_expr_type_at_depth(
         crate::util::report_cst_depth_exceeded!("infer_expr_type_at_depth", node);
         return None;
     }
-    let named = |name: &str| ResolvedType::named(name, uri);
+    let named = |name: &str| ResolvedType::intrinsic(name, uri);
     match node.kind() {
         KIND_INTEGER_LITERAL => Some(named("Int")),
         KIND_LONG_LITERAL => Some(named("Long")),
@@ -169,7 +169,6 @@ fn infer_expr_type_at_depth(
         }
         k if k == KIND_ADDITIVE_EXPR || k == KIND_MULTIPLICATIVE_EXPR => {
             infer_arithmetic_expr_type(node, bytes, deps, uri, depth)
-                .map(|type_name| named(&type_name))
         }
         k if k == KIND_PARENTHESIZED_EXPR => {
             infer_parenthesized_expr_type(node, bytes, deps, uri, depth)
@@ -197,23 +196,40 @@ fn infer_elvis_type(
     let left = operands.next()?;
     let right = operands.last()?;
     let non_null_left = infer_initializer_type(left, bytes, deps, uri, depth + 1)?.without_null();
-    let (left_written, left_uri) = with_origin(&non_null_left, uri);
-    let right_agrees = is_nothing_typed(right, bytes, deps, uri)
-        || (reports_its_nullability(right, bytes, deps, uri, depth + 1)
-            && infer_initializer_type(right, bytes, deps, uri, depth + 1).is_some_and(|right| {
-                let (right_written, right_uri) = with_origin(&right, uri);
-                right_written == left_written
-                    && (left_uri == right_uri
-                        || deps.same_type_in_scopes(&left_written, &left_uri, &right_uri))
-            }));
-    if !right_agrees {
+    let is_nullable = if is_nothing_typed(right, bytes, deps, uri) {
+        false
+    } else if reports_its_nullability(right, bytes, deps, uri, depth + 1) {
+        let right_type = infer_initializer_type(right, bytes, deps, uri, depth + 1)?;
+        joined(&non_null_left, &right_type, deps)?.is_nullable()
+    } else {
         return None;
-    }
-    match form {
-        TypeTextForm::AsWritten => Some(non_null_left),
-        TypeTextForm::BareName => infer_expr_type_at_depth(left, bytes, deps, uri, depth + 1)
-            .map(|left_type| left_type.without_null()),
-    }
+    };
+    let left_type = match form {
+        TypeTextForm::AsWritten => non_null_left,
+        TypeTextForm::BareName => {
+            infer_expr_type_at_depth(left, bytes, deps, uri, depth + 1)?.without_null()
+        }
+    };
+    Some(if is_nullable {
+        left_type.nullable()
+    } else {
+        left_type
+    })
+}
+
+/// The one type both sides have, `None` when they are not the same class.
+fn joined(
+    left: &ResolvedType,
+    right: &ResolvedType,
+    deps: &impl InferDeps,
+) -> Option<ResolvedType> {
+    let joined = identified(left, deps).join(&identified(right, deps));
+    (!matches!(joined.head(), TypeHead::Unknown)).then_some(joined)
+}
+
+/// `resolved` with its class names looked up, ready to be compared.
+pub(super) fn identified(resolved: &ResolvedType, deps: &impl InferDeps) -> ResolvedType {
+    resolved.identified(&|written, scope| deps.class_identity(written, scope))
 }
 
 /// Whether the type `infer_initializer_type` gives `expression` says if it
@@ -693,9 +709,8 @@ fn infer_delegated_value_type(
         if let Some(explicit) = explicit_value_type(delegate, bytes) {
             // Written at the call site, so resolved there; unresolved (a type
             // parameter of the enclosing function, say) is unknown.
-            return deps
-                .names_type_in_scope(&explicit, uri)
-                .then(|| lower(&explicit, uri));
+            let explicit = lower(&explicit, uri);
+            return is_class(&identified(&explicit, deps)).then_some(explicit);
         }
     }
     match shape {
@@ -718,12 +733,11 @@ fn infer_delegated_value_type(
 /// or an extension such as Compose's `State<T>.getValue`), its type
 /// arguments substituted.
 ///
-/// The value type is usually one of the delegate type's type arguments, and
-/// this engine tracks only where a type's head was written, not its
-/// arguments (`State<State>`'s argument can come from a view model's
-/// supertype list two files away). So the name must name the same type from
-/// the file it was written in as from the file the delegate is used in,
-/// which is also where it is then looked up; otherwise the value is unknown.
+/// A non-generic delegate substitutes nothing, so the type stays written
+/// where the getter wrote it. A generic one's value is usually a type
+/// argument, and substitution is still text: the argument's own file is lost.
+/// Its name must then name a class in the caller's file, which is where it is
+/// looked up, and not a different one where the getter wrote it.
 fn infer_get_value_type(
     delegate: Node<'_>,
     bytes: &[u8],
@@ -736,10 +750,19 @@ fn infer_get_value_type(
     let (delegate_text, delegate_uri) = with_origin(&delegate_type, uri);
     let value_type = member_get_value_type(&holder, &delegate_text, deps, &delegate_uri)
         .or_else(|| extension_get_value_type(&holder, &delegate_text, deps, uri))?;
+    let substitutes_nothing = delegate_type.arguments().is_empty();
+    if substitutes_nothing {
+        return is_class(&identified(&value_type, deps)).then_some(value_type);
+    }
     let (value_text, written_in) = with_origin(&value_type, uri);
-    let names_the_same_type = deps.names_type_in_scope(&value_text, uri)
-        && deps.same_type_in_scopes(&value_text, &written_in, uri);
-    names_the_same_type.then(|| value_type.written_at(uri))
+    let in_caller = identified(&lower(&value_text, uri), deps);
+    let from_getter = identified(&lower(&value_text, &written_in), deps);
+    let agrees = from_getter.same_type(&in_caller) != TypeEquality::Different;
+    (is_class(&in_caller) && agrees).then(|| lower(&value_text, uri))
+}
+
+fn is_class(resolved: &ResolvedType) -> bool {
+    matches!(resolved.head(), TypeHead::Class { .. })
 }
 
 /// The `getValue` member of the delegate type, with the `?` its declaration
@@ -1063,7 +1086,12 @@ fn infer_if_expr_type<D: InferDeps>(
     let else_expr = bodies.next()?.child(0)?;
     let then_type = infer_expr_type_at_depth(then_expr, bytes, deps, uri, depth + 1)?;
     let else_type = infer_expr_type_at_depth(else_expr, bytes, deps, uri, depth + 1)?;
-    (then_type.to_string() == else_type.to_string()).then(|| then_type.written_at(uri))
+    let is_nullable = joined(&then_type, &else_type, deps)?.is_nullable();
+    Some(if is_nullable {
+        then_type.nullable()
+    } else {
+        then_type
+    })
 }
 
 /// `a..b` or `a..<b`: infer `IntRange` only when both operands are integer
@@ -1100,7 +1128,6 @@ fn infer_parenthesized_expr_type<D: InferDeps>(
 ) -> Option<ResolvedType> {
     let inner = node.named_child(0)?;
     infer_expr_type_at_depth(inner, bytes, deps, uri, depth + 1)
-        .map(|resolved| resolved.written_at(uri))
 }
 
 /// Numeric rank for Kotlin's arithmetic operand-promotion, highest wins
@@ -1136,15 +1163,31 @@ fn infer_arithmetic_expr_type<D: InferDeps>(
     deps: &D,
     uri: &Url,
     depth: usize,
-) -> Option<String> {
+) -> Option<ResolvedType> {
     let lhs = node.child(0)?;
     let op = node.child(1)?.utf8_text(bytes).ok()?;
     let rhs = node.child(2)?;
-    let lhs_ty = infer_expr_type_at_depth(lhs, bytes, deps, uri, depth + 1)?.to_string();
+    let lhs_type = infer_expr_type_at_depth(lhs, bytes, deps, uri, depth + 1)?;
+    let rhs_type = infer_expr_type_at_depth(rhs, bytes, deps, uri, depth + 1);
+    // Operands are read by spelling, and a user `operator plus` may return a
+    // same-named class: only operands with a fixed built-in identity make the
+    // result built-in, otherwise it is resolved in this file.
+    let on_intrinsics = lhs_type.is_intrinsic()
+        && rhs_type
+            .as_ref()
+            .is_some_and(|operand| operand.is_intrinsic());
+    let result = |type_name: &str| {
+        if on_intrinsics {
+            ResolvedType::intrinsic(type_name, uri)
+        } else {
+            ResolvedType::named(type_name, uri)
+        }
+    };
+    let lhs_ty = lhs_type.to_string();
     if op == "+" && lhs_ty == "String" {
-        return Some("String".to_owned());
+        return Some(result("String"));
     }
-    let rhs_ty = infer_expr_type_at_depth(rhs, bytes, deps, uri, depth + 1)?.to_string();
+    let rhs_ty = rhs_type?.to_string();
     let lhs_rank = numeric_rank(&lhs_ty)?;
     let rhs_rank = numeric_rank(&rhs_ty)?;
     // Kotlin has no same-rank arithmetic overload for `Byte`/`Short`: unlike
@@ -1154,9 +1197,13 @@ fn infer_arithmetic_expr_type<D: InferDeps>(
     // operand outranks `Byte`/`Short`, the result promotes to `Int` rather than
     // staying at the narrower operand type.
     if lhs_rank == 0 && rhs_rank == 0 {
-        return Some("Int".to_owned());
+        return Some(result("Int"));
     }
-    Some(if lhs_rank >= rhs_rank { lhs_ty } else { rhs_ty })
+    Some(result(if lhs_rank >= rhs_rank {
+        &lhs_ty
+    } else {
+        &rhs_ty
+    }))
 }
 
 #[cfg(test)]
