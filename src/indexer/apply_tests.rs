@@ -853,4 +853,57 @@ fn outside_workspace_resolves_relative_paths_against_root() {
     let library_paths = super::outside_workspace(&source_paths, &root);
 
     assert_eq!(library_paths, vec![external.to_string_lossy().into_owned()]);
+
+/// Regression (#371): library files restored from the cache have `lines`
+/// stripped; `lines_for` must read them from disk instead of returning an
+/// empty vec (which made the cursor word lookup, and so find-references, fail).
+#[test]
+fn lines_for_falls_back_to_disk_when_indexed_lines_are_stripped() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("StoreClient.java");
+    std::fs::write(
+        &path,
+        "interface StoreClient {\n    String fetchItem(long id);\n}\n",
+    )
+    .unwrap();
+    let file_uri = Url::from_file_path(&path).unwrap();
+
+    let idx = Indexer::new();
+    let mut stripped = (*idx
+        .index_content(&file_uri, "interface StoreClient {}")
+        .unwrap())
+    .clone();
+    stripped.lines = Arc::new(Vec::new());
+    idx.files.insert(file_uri.to_string(), Arc::new(stripped));
+
+    let lines = idx.lines_for(&file_uri).unwrap();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[1], "    String fetchItem(long id);");
+}
+
+/// Regression (#371): `enclosing_class_at` on a library file restored with
+/// stripped `lines` must still find the class (it parses the file from disk).
+#[test]
+fn enclosing_class_at_works_when_indexed_lines_are_stripped() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("StoreClient.java");
+    std::fs::write(
+        &path,
+        "package demo.api;\npublic interface StoreClient {\n    String fetchItem(long id);\n}\n",
+    )
+    .unwrap();
+    let file_uri = Url::from_file_path(&path).unwrap();
+
+    let idx = Indexer::new();
+    let mut stripped = (*idx
+        .index_content(&file_uri, "interface StoreClient {}")
+        .unwrap())
+    .clone();
+    stripped.lines = Arc::new(Vec::new());
+    idx.files.insert(file_uri.to_string(), Arc::new(stripped));
+
+    assert_eq!(
+        idx.enclosing_class_at(&file_uri, 2).as_deref(),
+        Some("StoreClient")
+    );
 }
