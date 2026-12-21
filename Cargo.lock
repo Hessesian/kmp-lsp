@@ -832,7 +832,7 @@ dependencies = [
 
 [[package]]
 name = "kmp-lsp"
-version = "0.28.1"
+version = "0.28.2"
 dependencies = [
  "bincode",
  "brokk-tree-sitter-kotlin",
