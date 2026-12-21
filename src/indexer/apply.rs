@@ -31,6 +31,17 @@ use crate::types::{
     WorkspaceIndexResult,
 };
 
+/// Source paths that are not part of the workspace itself. Build-layout roots
+/// (`<root>/src/main/kotlin`) are auto-added as source paths but hold the
+/// workspace's own code, which must not be classified as `Library`.
+fn outside_workspace(source_paths: &[String], workspace_root: &Path) -> Vec<String> {
+    resolve_source_paths(source_paths, workspace_root)
+        .into_iter()
+        .filter(|resolved| !resolved.starts_with(workspace_root))
+        .map(|resolved| resolved.to_string_lossy().into_owned())
+        .collect()
+}
+
 fn classify_source_set(uri: &str, source_paths: &[String]) -> SourceSet {
     for source_path in source_paths {
         let normalized = to_forward_slash(std::path::Path::new(source_path));
@@ -514,7 +525,11 @@ impl Indexer {
             .source_paths_raw
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        classify_source_set(uri, &guard)
+        let library_source_paths = match self.workspace_root.get() {
+            Some(root) => outside_workspace(&guard, &root),
+            None => guard.clone(),
+        };
+        classify_source_set(uri, &library_source_paths)
     }
 
     fn with_classified_source_set(&self, uri: &str, file_data: Arc<FileData>) -> Arc<FileData> {
