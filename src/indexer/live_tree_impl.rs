@@ -90,11 +90,7 @@ impl Indexer {
 
         let is_open = self.live_lines.contains_key(uri.as_str());
         if !is_open {
-            let indexed_lines = self
-                .files
-                .get(uri.as_str())
-                .map(|file| Arc::clone(&file.lines));
-            if let Some(lines) = indexed_lines {
+            if let Some(lines) = self.indexed_lines(uri) {
                 return self.parse_unopened(uri, &lines);
             }
         }

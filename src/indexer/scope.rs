@@ -94,15 +94,23 @@ impl Indexer {
     }
 
     /// Returns a clone of the live (possibly unsaved) lines for a URI.
+    /// Source lines retained in the index for `uri`. `None` when the file is not
+    /// indexed or its `lines` were stripped (library cache restore).
+    pub(crate) fn indexed_lines(&self, uri: &Url) -> Option<Arc<Vec<String>>> {
+        let file = self.files.get(uri.as_str())?;
+        (!file.lines.is_empty()).then(|| Arc::clone(&file.lines))
+    }
+
     pub(crate) fn lines_for(&self, uri: &Url) -> Option<Arc<Vec<String>>> {
         // Prefer live (unsaved) lines, fall back to indexed file.
         if let Some(live) = self.live_lines.get(uri.as_str()) {
             return Some(live.clone());
         }
-        if let Some(f) = self.files.get(uri.as_str()) {
-            return Some(f.lines.clone());
+        if let Some(lines) = self.indexed_lines(uri) {
+            return Some(lines);
         }
-        // File not indexed yet (cold start / indexing in progress) — read from disk
+        // File not indexed yet (cold start / indexing in progress), or restored
+        // from the library cache with its `lines` stripped — read from disk
         // so that word_at / word_and_qualifier_at work and rg fallbacks can fire.
         if let Ok(path) = uri.to_file_path() {
             if let Ok(content) = std::fs::read_to_string(&path) {
@@ -456,11 +464,11 @@ impl Indexer {
         }
 
         // ── Text fallback ────────────────────────────────────────────────────
-        let file = self.files.get(uri.as_str())?;
+        let lines = self.lines_for(uri)?;
         let mut depth = 0i32;
-        let end = row.min(file.lines.len().saturating_sub(1));
+        let end = row.min(lines.len().saturating_sub(1));
         for i in (0..=end).rev() {
-            let line = match file.lines.get(i) {
+            let line = match lines.get(i) {
                 Some(l) => l,
                 None => continue,
             };
@@ -478,7 +486,7 @@ impl Indexer {
                 }
                 let scan_up = i.saturating_sub(DECL_SCAN_UP_LINES);
                 for j in (scan_up..i).rev() {
-                    if let Some(prev) = file.lines.get(j) {
+                    if let Some(prev) = lines.get(j) {
                         if let Some(name) = extract_class_decl_name(prev.trim()) {
                             return Some(name);
                         }

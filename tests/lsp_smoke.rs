@@ -45,6 +45,12 @@ impl LspClient {
     /// `workspace_root` is passed as `KMP_LSP_WORKSPACE_ROOT` so the server
     /// uses the synthetic fixture directory even if a real config file exists.
     fn spawn(workspace_root: &Path) -> Self {
+        Self::spawn_with_cache(workspace_root, None)
+    }
+
+    /// Like [`Self::spawn`], but pins `XDG_CACHE_HOME` so a second spawn can
+    /// restore the on-disk caches the first one wrote.
+    fn spawn_with_cache(workspace_root: &Path, cache_home: Option<&Path>) -> Self {
         // Canonicalize the root so the server uses the same path the OS returns
         // when walking files (resolves /var -> /private/var on macOS, short
         // 8.3 names -> long names on Windows).
@@ -66,7 +72,11 @@ impl LspClient {
                 empty_gradle_home.display()
             )
         });
-        let mut child = Command::new(BIN)
+        let mut command = Command::new(BIN);
+        if let Some(cache_home) = cache_home {
+            command.env("XDG_CACHE_HOME", cache_home);
+        }
+        let mut child = command
             .args(["--stdio"])
             .env("KMP_LSP_WORKSPACE_ROOT", &canonical)
             .env("GRADLE_USER_HOME", &empty_gradle_home)
@@ -338,6 +348,15 @@ impl Drop for LspClient {
             "params": null,
         }));
         self.write_raw(&json!({"jsonrpc":"2.0","method":"exit","params":null}));
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        while Instant::now() < deadline {
+            if matches!(self._child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self._child.kill();
+        let _ = self._child.wait();
     }
 }
 
@@ -1005,5 +1024,102 @@ fn smoke_unused_import_diagnostic_on_edit() {
         &uri,
         "Unused import 'com.example.lib.Target'",
         Duration::from_secs(20),
+    );
+}
+
+/// Regression (#371): references on a Java method declared in an external
+/// `sourcePaths` library must find the same Kotlin caller on a cold start and
+/// after a restart that restores the library cache.
+#[test]
+fn smoke_references_to_library_java_method_survive_cache_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("app");
+    let library = dir.path().join("library");
+    let cache_home = dir.path().join("cache");
+    std::fs::create_dir_all(&cache_home).unwrap();
+
+    let java_text =
+        "package demo.api;\npublic interface StoreClient {\n    String fetchItem(long id);\n}\n";
+    write(&library, "demo/api/StoreClient.java", java_text);
+    write(
+        &root,
+        "src/main/kotlin/demo/web/Controller.kt",
+        "package demo.web\nimport demo.api.StoreClient\nclass Controller(val service: StoreClient) {\n    fun load(id: Long): String {\n        return service.fetchItem(id)\n    }\n}\n",
+    );
+    write(
+        &root,
+        "workspace.json",
+        &format!(
+            r#"{{"sourcePaths":["{}"],"jarPaths":[]}}"#,
+            canonical_root(&library)
+                .to_string_lossy()
+                .replace('\\', "\\\\")
+        ),
+    );
+
+    let references_to_fetch_item = || -> Vec<String> {
+        let mut client = LspClient::spawn_with_cache(&root, Some(&cache_home));
+        client.initialize(&root);
+        client.wait_for_indexing();
+        // Library source paths are indexed after the `indexing` progress ends.
+        let deadline = Instant::now() + INDEXING_TIMEOUT;
+        loop {
+            let response = client.request("workspace/symbol", json!({"query": "StoreClient"}));
+            let found = response["result"]
+                .as_array()
+                .is_some_and(|symbols| !symbols.is_empty());
+            if found {
+                break;
+            }
+            assert!(Instant::now() < deadline, "library never indexed");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let java_uri = file_uri(&library, "demo/api/StoreClient.java");
+        client.open_file(&java_uri, "java", java_text);
+        let response = client.request(
+            "textDocument/references",
+            json!({
+                "textDocument": {"uri": java_uri},
+                "position": pos(java_text, 2, 14),
+                "context": {"includeDeclaration": false},
+            }),
+        );
+        response["result"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|location| location["uri"].as_str().map(str::to_owned))
+            .collect()
+    };
+
+    let library_manifest_written = || -> bool {
+        std::fs::read_dir(cache_home.join("kmp-lsp"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                entry.file_name().to_string_lossy().starts_with("library-")
+                    && entry.path().join("manifest.bin").is_file()
+            })
+    };
+
+    let cold = references_to_fetch_item();
+    let deadline = Instant::now() + INDEXING_TIMEOUT;
+    while !library_manifest_written() {
+        assert!(
+            Instant::now() < deadline,
+            "first server never persisted the library cache, so the restart cannot exercise the restore path"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        cold.iter().any(|uri| uri.ends_with("Controller.kt")),
+        "cold start must find the Kotlin caller: {cold:?}"
+    );
+    let warm = references_to_fetch_item();
+    assert!(
+        warm.iter().any(|uri| uri.ends_with("Controller.kt")),
+        "restart restoring the library cache must still find the Kotlin caller: {warm:?}"
     );
 }
