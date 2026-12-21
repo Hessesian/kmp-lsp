@@ -35,13 +35,10 @@ use crate::types::{
 /// (`<root>/src/main/kotlin`) are auto-added as source paths but hold the
 /// workspace's own code, which must not be classified as `Library`.
 fn outside_workspace(source_paths: &[String], workspace_root: &Path) -> Vec<String> {
-    source_paths
-        .iter()
-        .filter(|source_path| {
-            let path = Path::new(source_path.as_str());
-            !path.is_relative() && !path.starts_with(workspace_root)
-        })
-        .cloned()
+    resolve_source_paths(source_paths, workspace_root)
+        .into_iter()
+        .filter(|resolved| !resolved.starts_with(workspace_root))
+        .map(|resolved| resolved.to_string_lossy().into_owned())
         .collect()
 }
 

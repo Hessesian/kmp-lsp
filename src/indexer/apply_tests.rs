@@ -838,3 +838,19 @@ fn workspace_files_under_layout_source_roots_are_not_library() {
     );
     assert!(workspace_has_jvm_sources(&idx));
 }
+
+/// Relative source paths resolve against the workspace root: one that stays
+/// inside it is workspace code, one that is absolute and outside stays Library.
+#[test]
+fn outside_workspace_resolves_relative_paths_against_root() {
+    let root = std::env::temp_dir().join("kmp-lsp-outside-workspace-test");
+    let external = std::env::temp_dir().join("kmp-lsp-outside-workspace-external");
+    let source_paths = vec![
+        "src/main/kotlin".to_owned(),
+        external.to_string_lossy().into_owned(),
+    ];
+
+    let library_paths = super::outside_workspace(&source_paths, &root);
+
+    assert_eq!(library_paths, vec![external.to_string_lossy().into_owned()]);
+}
