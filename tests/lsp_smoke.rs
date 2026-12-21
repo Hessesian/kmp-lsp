@@ -348,6 +348,15 @@ impl Drop for LspClient {
             "params": null,
         }));
         self.write_raw(&json!({"jsonrpc":"2.0","method":"exit","params":null}));
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        while Instant::now() < deadline {
+            if matches!(self._child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self._child.kill();
+        let _ = self._child.wait();
     }
 }
 
@@ -1084,7 +1093,26 @@ fn smoke_references_to_library_java_method_survive_cache_restore() {
             .collect()
     };
 
+    let library_manifest_written = || -> bool {
+        std::fs::read_dir(cache_home.join("kmp-lsp"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                entry.file_name().to_string_lossy().starts_with("library-")
+                    && entry.path().join("manifest.bin").is_file()
+            })
+    };
+
     let cold = references_to_fetch_item();
+    let deadline = Instant::now() + INDEXING_TIMEOUT;
+    while !library_manifest_written() {
+        assert!(
+            Instant::now() < deadline,
+            "first server never persisted the library cache, so the restart cannot exercise the restore path"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
     assert!(
         cold.iter().any(|uri| uri.ends_with("Controller.kt")),
         "cold start must find the Kotlin caller: {cold:?}"
