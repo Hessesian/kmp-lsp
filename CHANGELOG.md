@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.28.2
+
+### Bug fixes
+
+- **Gradle JAR indexing no longer skipped on standard layouts** — auto-detected build-layout roots (`src/main/kotlin`, …) were classified as library, so a workspace with no root-level `.kt`/`.kts` file looked like it had no JVM sources and the Gradle-cache JAR pipeline was skipped (`null` go-to-definition into dependencies). Workspace files under those roots now stay `Main` (#370, #372).
+- **Find References keeps Kotlin callers of external Java declarations after a restart** — library files restored from the cache have their source lines stripped; `lines_for`, `live_doc_or_parse` and `enclosing_class_at` treated that as real content, losing the declaring class and the callers. They now fall back to reading from disk (#371, #373).
+
 ## 0.28.1
 
 ### Bug fixes
