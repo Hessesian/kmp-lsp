@@ -853,6 +853,7 @@ fn outside_workspace_resolves_relative_paths_against_root() {
     let library_paths = super::outside_workspace(&source_paths, &root);
 
     assert_eq!(library_paths, vec![external.to_string_lossy().into_owned()]);
+}
 
 /// Regression (#371): library files restored from the cache have `lines`
 /// stripped; `lines_for` must read them from disk instead of returning an
