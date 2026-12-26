@@ -908,3 +908,76 @@ fn enclosing_class_at_works_when_indexed_lines_are_stripped() {
         Some("StoreClient")
     );
 }
+
+/// Documents the half-applied-file window: `apply_file_result` first removes a
+/// file's old entries from `definitions`/`qualified`, then inserts the new ones,
+/// with no lock spanning both steps. A reader running between the two sees a
+/// symbol that exists in both the old and the new content as missing.
+#[test]
+#[ignore = "documents the half-applied window; fixed by IndexSnapshot"]
+fn concurrent_reader_never_sees_a_symbol_present_in_both_versions_go_missing() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    const UPDATES: usize = 2_000;
+    const READERS: usize = 4;
+
+    let file_uri = uri("half_applied_window/Stable.kt");
+    let indexer = Arc::new(Indexer::new());
+    let version = |round: usize| {
+        format!(
+            "package com.example\n\nclass Stable\n\nclass Extra{}\n",
+            round % 2
+        )
+    };
+    indexer.index_content(&file_uri, &version(0));
+
+    let writer_done = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let missing_definition = Arc::new(AtomicUsize::new(0));
+    let missing_qualified = Arc::new(AtomicUsize::new(0));
+
+    let readers: Vec<_> = (0..READERS)
+        .map(|_| {
+            let indexer = Arc::clone(&indexer);
+            let writer_done = Arc::clone(&writer_done);
+            let reads = Arc::clone(&reads);
+            let missing_definition = Arc::clone(&missing_definition);
+            let missing_qualified = Arc::clone(&missing_qualified);
+            std::thread::spawn(move || {
+                while !writer_done.load(Ordering::Acquire) {
+                    let has_definition = indexer
+                        .definitions
+                        .get("Stable")
+                        .is_some_and(|locations| !locations.is_empty());
+                    let has_qualified = indexer.qualified.contains_key("com.example.Stable");
+                    if !has_definition {
+                        missing_definition.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if !has_qualified {
+                        missing_qualified.fetch_add(1, Ordering::Relaxed);
+                    }
+                    reads.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        })
+        .collect();
+
+    for round in 1..=UPDATES {
+        indexer.index_content(&file_uri, &version(round));
+        // Between applies the index is whole: every miss below is mid-apply.
+        assert!(indexer.qualified.contains_key("com.example.Stable"));
+    }
+    writer_done.store(true, Ordering::Release);
+    for reader in readers {
+        reader.join().unwrap();
+    }
+
+    let reads = reads.load(Ordering::Relaxed);
+    let missing_definition = missing_definition.load(Ordering::Relaxed);
+    let missing_qualified = missing_qualified.load(Ordering::Relaxed);
+    assert!(
+        missing_definition == 0 && missing_qualified == 0,
+        "over {UPDATES} updates and {reads} reads, `Stable` was missing from \
+         `definitions` {missing_definition} times and from `qualified` {missing_qualified} times"
+    );
+}
