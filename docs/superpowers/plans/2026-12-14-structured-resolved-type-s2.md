@@ -42,6 +42,11 @@
 - An operator extension on a built-in (`operator fun Int.plus(Money)`) is not looked up; the receiver lookup is by name.
 - A `for` loop still recognises a collection holder by its spelling, and `extension_get_value_type` matches its receiver by spelling.
 - The table moved to `kotlin_type.rs` unchanged with the I3 step, which needed `Map.Entry`; its contents changed last.
+- A member call types its arguments only when two or more overloads that fit the call's argument count and labels declare different returns; one overload, or overloads that agree, never type an argument. Argument typing can infer other members' bodies, and the cycle guard stops only exact repeats.
+- A local of function type invoked by name (`make(a, b)`) returns its function type's return. `Pair` and `Triple` are final, but their JVM `java.io.Serializable` supertype is not listed, so an overload taking `Serializable` does not accept a pair.
+- One member-read shape the base typed only by name, through the string path with no call shape, is no longer typed. It needs a typed answer, not a by-name lookup; out of scope.
+- `(-9).dp` and `(-0.15).sp` now resolve to the `Int` and `Double` extensions; the base picked by name. These count as retargets, and the new targets are correct.
+- `toPersistentList` retargets between duplicate JAR copies of one declaration: a pre-existing tie-break between JARs, not a change in this slice.
 
 ### Task 1: Identity
 

@@ -1282,3 +1282,26 @@ fn nested_getter_overrides_are_typed_in_bounded_work() {
     let typings = argument_typings() - before;
     assert!(typings <= 64, "{typings} argument typings");
 }
+
+/// Invoking a function-typed parameter yields the function type's return,
+/// whose class then picks the `map` overload returning `Panel`, not `List`.
+#[test]
+fn invoking_a_function_typed_parameter_yields_its_return_type() {
+    let fixture = Fixture::new(
+        "package app\n\
+         class A\nclass B\n\
+         class Panel(val heading: String)\n\
+         class Other(val heading: String)\n\
+         abstract class Mapper<F, T> {\n\
+         \x20   abstract fun map(data: F): T\n\
+         \x20   fun map(list: List<F>): List<T> = list.map { map(it) }\n\
+         }\n\
+         fun show(make: (A, B) -> Pair<A, B>, convert: Mapper<Pair<A, B>, Panel>, a: A, b: B) {\n\
+         \x20   val made = make(a, b)\n\
+         \x20   made\n\
+         \x20   convert.map(make(a, b)).let { it.heading }\n\
+         }\n",
+    );
+    assert_eq!(fixture.local_class("made", 1), class("kotlin", "Pair"));
+    assert_eq!(fixture.expression_class("it", 1), class("app", "Panel"));
+}

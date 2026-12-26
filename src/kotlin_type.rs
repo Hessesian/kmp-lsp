@@ -844,6 +844,9 @@ pub(crate) fn final_builtin_supertypes(name: &str) -> Option<&'static [&'static 
         "Int" | "Long" | "Short" | "Byte" | "Double" | "Float" => &["Number", "Comparable"],
         "Char" | "Boolean" => &["Comparable"],
         "Unit" => &[],
+        // shortcut: their JVM `java.io.Serializable` supertype is not listed;
+        // add it when a parameter of that type must take a pair.
+        "Pair" | "Triple" => &[],
         _ => return None,
     })
 }

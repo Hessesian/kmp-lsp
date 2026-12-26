@@ -407,15 +407,37 @@ fn infer_real_literal(node: Node<'_>, bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// Resolve the type of a `call_expression` node by delegating to the chain
-/// resolution path used by hover and semantic tokens.
+/// Resolve the type of a `call_expression` node: a local of function type
+/// invoked by name returns its function type's return; any other call goes
+/// through the chain resolution path used by hover and semantic tokens.
 fn infer_call_expr_type(
     node: Node<'_>,
     bytes: &[u8],
     deps: &impl InferDeps,
     uri: &Url,
 ) -> Option<ResolvedType> {
+    if let Some(returns) = invoked_function_value_return(node, bytes, deps, uri) {
+        return Some(returns);
+    }
     super::chain::resolve_call_expr_type_with_origin(node, bytes, deps, uri).map(lower_with_origin)
+}
+
+/// The return of `name(..)` when `name` is a local whose type is a function
+/// type, such as a `make: (A, B) -> Panel` parameter.
+fn invoked_function_value_return(
+    call: Node<'_>,
+    bytes: &[u8],
+    deps: &impl InferDeps,
+    uri: &Url,
+) -> Option<ResolvedType> {
+    let callee = call.first_child_of_kind(KIND_SIMPLE_IDENT)?;
+    let name = callee.utf8_text(bytes).ok()?;
+    let BindingType::Typed(binding) = infer_local_type_at(name, callee, bytes, deps, uri) else {
+        return None;
+    };
+    binding
+        .function()
+        .map(|function| function.returns().clone())
 }
 
 /// Resolve the type of a `simple_identifier` or `type_identifier`.
