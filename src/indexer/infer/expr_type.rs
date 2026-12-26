@@ -16,9 +16,9 @@
 //! | `comparison_expression`   | `Boolean`              |
 //! | `disjunction_expression`  | `Boolean`              |
 //! | `conjunction_expression`  | `Boolean`              |
-//! | `prefix_expression` (`!`) | `Boolean`              |
+//! | `prefix_expression`       | the operand's operator |
 //! | `if_expression`           | type when both branches agree |
-//! | `range_expression` (int)  | `IntRange`             |
+//! | range and arithmetic      | the left operand's operator |
 //! | `as_expression` (`as`/`as?`) | the cast's own target type |
 //! | `simple_identifier`       | variable type from index |
 //! | `type_identifier`         | variable type from index |
@@ -53,7 +53,7 @@ use super::deps::{CallShape, InferDeps, ReceiverCall};
 use super::lambda::LAMBDA_RESULT_FNS;
 use super::type_subst::build_ext_fn_type_subst;
 use crate::detail_text::ReturnNullability;
-use crate::kotlin_type::{ResolvedType, TypeEquality, TypeHead, TypeScope};
+use crate::kotlin_type::{ClassIdentity, ResolvedType, TypeEquality, TypeHead, TypeScope};
 
 // ─── public API ───────────────────────────────────────────────────────────────
 
@@ -161,14 +161,11 @@ fn infer_expr_type_at_depth(
         {
             Some(named("Boolean"))
         }
-        k if k == KIND_PREFIX_EXPR => infer_prefix_expr_type(node, bytes).map(named),
+        k if k == KIND_PREFIX_EXPR => infer_prefix_expr_type(node, bytes, deps, uri, depth),
         k if k == KIND_AS_EXPR => infer_as_expr_type(node, bytes, uri),
         k if k == KIND_IF_EXPR => infer_if_expr_type(node, bytes, deps, uri, depth),
-        k if k == KIND_RANGE_EXPR => {
-            infer_range_expr_type(node, bytes, deps, uri, depth).map(named)
-        }
-        k if k == KIND_ADDITIVE_EXPR || k == KIND_MULTIPLICATIVE_EXPR => {
-            infer_arithmetic_expr_type(node, bytes, deps, uri, depth)
+        k if k == KIND_RANGE_EXPR || k == KIND_ADDITIVE_EXPR || k == KIND_MULTIPLICATIVE_EXPR => {
+            infer_binary_operator_type(node, bytes, deps, uri, depth)
         }
         k if k == KIND_PARENTHESIZED_EXPR => {
             infer_parenthesized_expr_type(node, bytes, deps, uri, depth)
@@ -1026,16 +1023,19 @@ fn nav_is_call_callee(node: Node<'_>) -> bool {
     parent.kind() == KIND_CALL_EXPR && parent.child(0).map(|child| child.id()) == Some(node.id())
 }
 
-/// `!expr` → `Boolean`; other prefix operators (`-`, `+`) are arithmetic and
-/// not inferable without knowing the operand type.
-fn infer_prefix_expr_type(node: Node<'_>, bytes: &[u8]) -> Option<&'static str> {
-    let op = node.child(0)?;
-    let text = op.utf8_text(bytes).ok()?;
-    if text == "!" {
-        Some("Boolean")
-    } else {
-        None
-    }
+/// `!x`, `-x`, `+x`: the operator its operand dispatches to.
+fn infer_prefix_expr_type<D: InferDeps>(
+    node: Node<'_>,
+    bytes: &[u8],
+    deps: &D,
+    uri: &Url,
+    depth: usize,
+) -> Option<ResolvedType> {
+    let operator = Operator::prefix(node.child(0)?.utf8_text(bytes).ok()?)?;
+    let operand_count = node.named_child_count() as u32;
+    let operand = node.named_child(operand_count.checked_sub(1)?)?;
+    let operand_type = infer_expr_type_at_depth(operand, bytes, deps, uri, depth + 1)?;
+    operator_result(operator, &operand_type, None, deps, uri)
 }
 
 /// `x as Type` / `x as? Type`: the cast's own target type IS the expression's
@@ -1094,28 +1094,6 @@ fn infer_if_expr_type<D: InferDeps>(
     })
 }
 
-/// `a..b` or `a..<b`: infer `IntRange` only when both operands are integer
-/// literals. Any other operand type requires the compiler.
-fn infer_range_expr_type<D: InferDeps>(
-    node: Node<'_>,
-    bytes: &[u8],
-    deps: &D,
-    uri: &Url,
-    depth: usize,
-) -> Option<&'static str> {
-    let lhs = node.child(0)?;
-    let rhs_idx = (node.child_count() as u32).checked_sub(1)?;
-    let rhs = node.child(rhs_idx)?;
-    let lhs_ty = infer_expr_type_at_depth(lhs, bytes, deps, uri, depth + 1)?.to_string();
-    let rhs_ty = infer_expr_type_at_depth(rhs, bytes, deps, uri, depth + 1)?.to_string();
-    match (lhs_ty.as_str(), rhs_ty.as_str()) {
-        ("Int", "Int") => Some("IntRange"),
-        ("Long", "Long") | ("Int", "Long") | ("Long", "Int") => Some("LongRange"),
-        ("Char", "Char") => Some("CharRange"),
-        _ => None,
-    }
-}
-
 /// `(expr)`: the parenthesized form has the same type as its inner expression.
 /// tree-sitter-kotlin wraps the inner expression as this node's only named
 /// child (no separate node for the parens themselves).
@@ -1130,80 +1108,183 @@ fn infer_parenthesized_expr_type<D: InferDeps>(
     infer_expr_type_at_depth(inner, bytes, deps, uri, depth + 1)
 }
 
-/// Numeric rank for Kotlin's arithmetic operand-promotion, highest wins
-/// (`Int + Long` → `Long`, `Int + Double` → `Double`). Types outside this set
-/// (custom classes, `Char`, `Boolean`, …) return `None` — arithmetic operators
-/// on them are either overloads this function can't see without the operand's
-/// declared class (`Char`) or not arithmetic at all.
-fn numeric_rank(ty: &str) -> Option<u8> {
-    match ty {
-        "Byte" | "Short" => Some(0),
-        "Int" => Some(1),
-        "Long" => Some(2),
-        "Float" => Some(3),
-        "Double" => Some(4),
-        _ => None,
+/// A Kotlin operator: a call of the `operator fun` its left operand has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operator {
+    Plus,
+    Minus,
+    Times,
+    Div,
+    Rem,
+    RangeTo,
+    RangeUntil,
+    Not,
+    UnaryMinus,
+    UnaryPlus,
+}
+
+impl Operator {
+    fn binary(token: &str) -> Option<Operator> {
+        Some(match token {
+            "+" => Operator::Plus,
+            "-" => Operator::Minus,
+            "*" => Operator::Times,
+            "/" => Operator::Div,
+            "%" => Operator::Rem,
+            ".." => Operator::RangeTo,
+            "..<" => Operator::RangeUntil,
+            _ => return None,
+        })
+    }
+
+    fn prefix(token: &str) -> Option<Operator> {
+        Some(match token {
+            "!" => Operator::Not,
+            "-" => Operator::UnaryMinus,
+            "+" => Operator::UnaryPlus,
+            _ => return None,
+        })
+    }
+
+    fn function_name(self) -> &'static str {
+        match self {
+            Operator::Plus => "plus",
+            Operator::Minus => "minus",
+            Operator::Times => "times",
+            Operator::Div => "div",
+            Operator::Rem => "rem",
+            Operator::RangeTo => "rangeTo",
+            Operator::RangeUntil => "rangeUntil",
+            Operator::Not => "not",
+            Operator::UnaryMinus => "unaryMinus",
+            Operator::UnaryPlus => "unaryPlus",
+        }
     }
 }
 
-/// `a op b` for `+ - * / %` (`additive_expression` / `multiplicative_expression`,
-/// both shaped `(lhs) (operator token) (rhs)`).
-///
-/// Two cases, matching real Kotlin usage found via production-code testing
-/// (see `additive_identifier_operands_promote_to_long` / `multiplicative_int_literals_infers_int`):
-/// - Both operands numeric → the higher-ranked type wins (`numeric_rank`).
-/// - `+` with a `String` left operand → `String` (`String.plus(Any?): String`;
-///   Kotlin has no analogous `Any.plus(String)`, so only the left side counts).
-///
-/// Anything else (unresolvable operand, non-numeric non-`String` operand,
-/// `String` only on the right) returns `None` rather than guessing.
-fn infer_arithmetic_expr_type<D: InferDeps>(
+/// `a op b` for `+ - * / %` and `..`/`..<`, all shaped
+/// `(left) (operator token) (right)`.
+fn infer_binary_operator_type<D: InferDeps>(
     node: Node<'_>,
     bytes: &[u8],
     deps: &D,
     uri: &Url,
     depth: usize,
 ) -> Option<ResolvedType> {
-    let lhs = node.child(0)?;
-    let op = node.child(1)?.utf8_text(bytes).ok()?;
-    let rhs = node.child(2)?;
-    let lhs_type = infer_expr_type_at_depth(lhs, bytes, deps, uri, depth + 1)?;
-    let rhs_type = infer_expr_type_at_depth(rhs, bytes, deps, uri, depth + 1);
-    // Operands are read by spelling, and a user `operator plus` may return a
-    // same-named class: only operands with a fixed built-in identity make the
-    // result built-in, otherwise it is resolved in this file.
-    let on_intrinsics = lhs_type.is_intrinsic()
-        && rhs_type
-            .as_ref()
-            .is_some_and(|operand| operand.is_intrinsic());
-    let result = |type_name: &str| {
-        if on_intrinsics {
-            ResolvedType::intrinsic(type_name, uri)
-        } else {
-            ResolvedType::named(type_name, uri)
-        }
+    let operator = Operator::binary(node.child(1)?.utf8_text(bytes).ok()?)?;
+    let right_index = (node.child_count() as u32).checked_sub(1)?;
+    let left = infer_expr_type_at_depth(node.child(0)?, bytes, deps, uri, depth + 1)?;
+    let right = infer_expr_type_at_depth(node.child(right_index)?, bytes, deps, uri, depth + 1);
+    operator_result(operator, &left, right.as_ref(), deps, uri)
+}
+
+/// What `operator` gives on `left` (and `right`, for a binary one). Kotlin
+/// dispatches on the left operand's class: a Kotlin built-in follows the
+/// built-in table, any other class its declared operator member or extension.
+fn operator_result<D: InferDeps>(
+    operator: Operator,
+    left: &ResolvedType,
+    right: Option<&ResolvedType>,
+    deps: &D,
+    uri: &Url,
+) -> Option<ResolvedType> {
+    // shortcut: a nullable left operand is unknown even where a
+    // nullable-receiver extension (`String?.plus`) exists; upgrade when
+    // extensions are looked up by receiver identity.
+    if left.is_nullable() {
+        return None;
+    }
+    let left_class = class_of(left, deps)?;
+    let Some(left_name) = left_class.kotlin_name() else {
+        return declared_operator_result(operator, left, deps, uri);
     };
-    let lhs_ty = lhs_type.to_string();
-    if op == "+" && lhs_ty == "String" {
-        return Some(result("String"));
+    let right_name = right
+        .filter(|right| !right.is_nullable())
+        .and_then(|right| class_of(right, deps))
+        .and_then(|right_class| right_class.kotlin_name().map(str::to_owned));
+    // shortcut: an extension operator on a built-in (`Int.plus(Money)`) is not
+    // looked up: the receiver lookup is by name and would find a user class
+    // spelled `Int`; upgrade with an identity-keyed extension lookup.
+    let result = builtin_operator_result(operator, left_name, right_name.as_deref())?;
+    // I1: the built-in table fixes the result's class.
+    Some(ResolvedType::intrinsic(result, uri))
+}
+
+/// The class `resolved`'s head names, looked up where it was written.
+fn class_of(resolved: &ResolvedType, deps: &impl InferDeps) -> Option<ClassIdentity> {
+    match identified(resolved, deps).head() {
+        TypeHead::Class { identity, .. } => Some((**identity).clone()),
+        _ => None,
     }
-    let rhs_ty = rhs_type?.to_string();
-    let lhs_rank = numeric_rank(&lhs_ty)?;
-    let rhs_rank = numeric_rank(&rhs_ty)?;
-    // Kotlin has no same-rank arithmetic overload for `Byte`/`Short`: unlike
-    // `Int`/`Long`/`Float`/`Double`, which each define e.g. `Int.plus(Int): Int`,
-    // `Byte`/`Short` only define `plus`/`minus`/etc. overloads that return `Int`
-    // (`Byte.plus(Byte): Int`, `Byte.plus(Short): Int`, …) — so when neither
-    // operand outranks `Byte`/`Short`, the result promotes to `Int` rather than
-    // staying at the narrower operand type.
-    if lhs_rank == 0 && rhs_rank == 0 {
-        return Some(result("Int"));
+}
+
+/// The return type of the `operator fun` the left operand's class declares,
+/// or an extension declares for it, read where that function was written.
+fn declared_operator_result<D: InferDeps>(
+    operator: Operator,
+    left: &ResolvedType,
+    deps: &D,
+    uri: &Url,
+) -> Option<ResolvedType> {
+    let (receiver_type, receiver_uri) = with_origin(left, uri);
+    let lookup_name = receiver_type.dotted_ident_prefix();
+    resolve_method_return_type_on(
+        &lookup_name,
+        &receiver_type,
+        operator.function_name(),
+        deps,
+        &receiver_uri,
+    )
+    .map(lower_with_origin)
+}
+
+/// The `kotlin` built-in `operator` gives on the built-ins `left` and `right`
+/// (`None` for a prefix operator or an operand of another class).
+fn builtin_operator_result(
+    operator: Operator,
+    left: &str,
+    right: Option<&str>,
+) -> Option<&'static str> {
+    match (operator, left, right) {
+        // `String.plus(Any?)`: the right operand can be anything.
+        (Operator::Plus, "String", _) => Some("String"),
+        (Operator::Not, "Boolean", None) => Some("Boolean"),
+        (Operator::UnaryMinus | Operator::UnaryPlus, number, None) => promoted(number, number),
+        (Operator::Minus, "Char", Some("Char")) => Some("Int"),
+        (Operator::Plus | Operator::Minus, "Char", Some("Int")) => Some("Char"),
+        (Operator::RangeTo | Operator::RangeUntil, _, Some(right)) => range_of(left, right),
+        (
+            Operator::Plus | Operator::Minus | Operator::Times | Operator::Div | Operator::Rem,
+            _,
+            Some(right),
+        ) => promoted(left, right),
+        _ => None,
     }
-    Some(result(if lhs_rank >= rhs_rank {
-        &lhs_ty
-    } else {
-        &rhs_ty
-    }))
+}
+
+/// Kotlin's numeric promotion: the wider operand wins, and `Byte`/`Short`
+/// arithmetic is `Int` (they declare no same-width overloads).
+fn promoted(left: &str, right: &str) -> Option<&'static str> {
+    const BY_RANK: [&str; 5] = ["Int", "Int", "Long", "Float", "Double"];
+    let rank = |name: &str| match name {
+        "Byte" | "Short" => Some(0),
+        "Int" => Some(1),
+        "Long" => Some(2),
+        "Float" => Some(3),
+        "Double" => Some(4),
+        _ => None,
+    };
+    let wider = rank(left)?.max(rank(right)?);
+    Some(BY_RANK[wider])
+}
+
+fn range_of(left: &str, right: &str) -> Option<&'static str> {
+    match (left, right) {
+        ("Int", "Int") => Some("IntRange"),
+        ("Long", "Long") | ("Int", "Long") | ("Long", "Int") => Some("LongRange"),
+        ("Char", "Char") => Some("CharRange"),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

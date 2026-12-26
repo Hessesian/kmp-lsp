@@ -2,7 +2,7 @@ use tower_lsp::lsp_types::{Location, Position, SymbolKind, Url};
 
 use crate::indexer::{infer_local_type_at, BindingType, Indexer, InferDeps};
 use crate::node_ext::NodeExt;
-use crate::types::FileData;
+use crate::types::{FileData, SymbolEntry};
 use crate::StrExt;
 
 use super::ensure_file_data;
@@ -1728,41 +1728,53 @@ fn find_method_return_type_declared_scoped(
     let classes = reachable_workspace_class_candidates(indexer, type_base, class_scope);
     classes.iter().find_map(|location| {
         let file_data = indexer.files.get(location.uri.as_str())?;
-        for symbol in &file_data.symbols {
-            if symbol.name != method_name {
-                continue;
-            }
-            if !matches!(
-                symbol.kind,
-                SymbolKind::FUNCTION | SymbolKind::METHOD | SymbolKind::OPERATOR
-            ) {
-                continue;
-            }
-            if symbol.container.as_deref() != Some(type_base) {
-                continue;
-            }
-            // Try detail first; fall back to source lines when detail is truncated.
-            let mut nullability = extract_return_nullability_from_detail(&symbol.detail);
-            let declared_type = extract_return_type_from_detail(&symbol.detail)
-                .or_else(|| {
-                    // detail may be truncated (120 char limit) — try the source lines.
-                    let start_line = symbol.selection_start() as usize;
-                    let full_sig = crate::indexer::collect_signature(&file_data.lines, start_line);
-                    nullability = extract_return_nullability_from_detail(&full_sig);
-                    extract_return_type_from_detail(&full_sig)
-                })
-                .map(|type_name| (type_name, location.uri.clone()))
-                // No declared type at all: the body's type, or `Unit`.
-                .or_else(|| infer_undeclared_return_type(indexer, &location.uri, symbol));
-            if let Some((type_name, written_in)) = declared_type {
-                return Some(DeclaredReturn {
-                    type_name,
-                    declared_in: Some(written_in),
-                    nullability,
-                });
-            }
-        }
-        None
+        let mut overloads = file_data
+            .symbols
+            .iter()
+            .filter(|symbol| is_member_function(symbol, method_name, type_base))
+            .filter_map(|symbol| {
+                member_declared_return(indexer, &file_data, &location.uri, symbol)
+            });
+        let first = overloads.next()?;
+        // Overloads that disagree have no one return without the arguments' types.
+        let overloads_agree = overloads.all(|other| other.type_name == first.type_name);
+        overloads_agree.then_some(first)
+    })
+}
+
+fn is_member_function(symbol: &SymbolEntry, method_name: &str, type_base: &str) -> bool {
+    let is_function = matches!(
+        symbol.kind,
+        SymbolKind::FUNCTION | SymbolKind::METHOD | SymbolKind::OPERATOR
+    );
+    symbol.name == method_name && is_function && symbol.container.as_deref() == Some(type_base)
+}
+
+/// The return type `symbol` declares, or its body's type, or `Unit`.
+fn member_declared_return(
+    indexer: &Indexer,
+    file_data: &FileData,
+    uri: &Url,
+    symbol: &SymbolEntry,
+) -> Option<DeclaredReturn> {
+    // Try detail first; fall back to source lines when detail is truncated.
+    let mut nullability = extract_return_nullability_from_detail(&symbol.detail);
+    let declared_type = extract_return_type_from_detail(&symbol.detail)
+        .or_else(|| {
+            // detail may be truncated (120 char limit) — try the source lines.
+            let start_line = symbol.selection_start() as usize;
+            let full_sig = crate::indexer::collect_signature(&file_data.lines, start_line);
+            nullability = extract_return_nullability_from_detail(&full_sig);
+            extract_return_type_from_detail(&full_sig)
+        })
+        .map(|type_name| (type_name, uri.clone()))
+        // No declared type at all: the body's type, or `Unit`.
+        .or_else(|| infer_undeclared_return_type(indexer, uri, symbol));
+    let (type_name, written_in) = declared_type?;
+    Some(DeclaredReturn {
+        type_name,
+        declared_in: Some(written_in),
+        nullability,
     })
 }
 

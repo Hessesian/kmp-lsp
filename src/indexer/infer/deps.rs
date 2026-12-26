@@ -605,6 +605,12 @@ impl TestDeps {
 
 #[cfg(test)]
 impl InferDeps for TestDeps {
+    /// No class is declared here, so a name is the Kotlin built-in of that name.
+    fn class_identity(&self, written: &str, _scope: &Url) -> Option<ClassIdentity> {
+        crate::resolver::class_identity::builtin_package(written)
+            .map(|package| ClassIdentity::new(package, written))
+    }
+
     fn find_fun_params_text(&self, fn_name: &str, uri: &Url) -> Option<String> {
         self.fun_sigs
             .get(&(uri.to_string(), fn_name.to_string()))

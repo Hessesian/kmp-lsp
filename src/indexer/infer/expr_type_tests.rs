@@ -115,7 +115,14 @@ fn conjunction_expression() {
 
 #[test]
 fn prefix_not() {
-    assert_eq!(infer("!flag"), Some("Boolean".into()));
+    let deps = TestDeps::new().with_var("file:///tmp/test.kt", "flag", "Boolean");
+    assert_eq!(infer_with_deps("!flag", &deps).as_deref(), Some("Boolean"));
+}
+
+/// I2: `!` on an operand of unknown class has no type.
+#[test]
+fn prefix_not_on_an_unknown_operand_is_unknown() {
+    assert_eq!(infer("!flag"), None);
 }
 
 #[test]

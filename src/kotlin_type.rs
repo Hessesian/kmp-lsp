@@ -63,6 +63,12 @@ impl ClassIdentity {
             path: path.to_owned(),
         }
     }
+
+    /// The name of a class of package `kotlin` (`Int`, `String`), the
+    /// operands the built-in operator table knows.
+    pub(crate) fn kotlin_name(&self) -> Option<&str> {
+        (self.package == "kotlin").then_some(self.path.as_str())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,12 +294,6 @@ impl ResolvedType {
             written: TypePath(name.to_owned()),
             scope: scope.clone(),
         })
-    }
-
-    /// Whether this is a `kotlin` built-in whose identity was fixed, not read
-    /// from a written name: a literal, or an operator result on literals.
-    pub(crate) fn is_intrinsic(&self) -> bool {
-        matches!(&self.head, TypeHead::Class { identity, .. } if identity.package == "kotlin")
     }
 
     pub(crate) fn unknown() -> ResolvedType {
