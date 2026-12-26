@@ -1785,19 +1785,39 @@ fn member_return_in_class(
         uri: &location.uri,
         type_base,
     };
-    let chosen = callable.chosen_by(overloads, call);
-    let mut overloads = chosen
+    let shaped = callable.fitting_shape(overloads, call);
+    let returns: Vec<(&SymbolEntry, DeclaredReturn)> = shaped
         .into_iter()
-        .filter_map(|symbol| member_declared_return(indexer, &file_data, &location.uri, symbol));
-    let Some(first) = overloads.next() else {
+        .filter_map(|symbol| {
+            member_declared_return(indexer, &file_data, &location.uri, symbol)
+                .map(|declared| (symbol, declared))
+        })
+        .collect();
+    if returns.is_empty() {
         return MemberReturn::NotDeclared;
-    };
-    let overloads_agree = overloads.all(|other| other.type_name == first.type_name);
-    if overloads_agree {
-        MemberReturn::Declared(first)
-    } else {
-        MemberReturn::Ambiguous
     }
+    // Arguments are typed only when the returns still disagree: typing one
+    // can infer other members' bodies, so an agreeing set must never pay it.
+    if let Some(agreed) = agreed_return(returns.iter()) {
+        return MemberReturn::Declared(agreed);
+    }
+    let Some(call) = call else {
+        return MemberReturn::Ambiguous;
+    };
+    let typed = returns
+        .iter()
+        .filter(|(symbol, _)| callable.arguments_fit(symbol, call));
+    agreed_return(typed).map_or(MemberReturn::Ambiguous, MemberReturn::Declared)
+}
+
+/// The return every overload declares; `None` when they differ or there are none.
+fn agreed_return<'item>(
+    mut returns: impl Iterator<Item = &'item (&'item SymbolEntry, DeclaredReturn)>,
+) -> Option<DeclaredReturn> {
+    let (_, first) = returns.next()?;
+    returns
+        .all(|(_, other)| other.type_name == first.type_name)
+        .then(|| first.clone())
 }
 
 /// The overloads of one class's member, and what reads their parameters.
@@ -1809,9 +1829,10 @@ struct MemberOverloads<'a> {
 }
 
 impl MemberOverloads<'_> {
-    /// The overloads `call` could call: all of them without a call, or when
-    /// none fits, so an unreadable signature never hides a member.
-    fn chosen_by<'symbol>(
+    /// The overloads `call`'s argument count and labels suit: all of them
+    /// without a call, or when none suits, so an unreadable signature never
+    /// hides a member. Reads no argument's type.
+    fn fitting_shape<'symbol>(
         &self,
         overloads: Vec<&'symbol SymbolEntry>,
         call: Option<&MemberCall>,
@@ -1822,7 +1843,7 @@ impl MemberOverloads<'_> {
         let fitting: Vec<&SymbolEntry> = overloads
             .iter()
             .copied()
-            .filter(|overload| self.fits(overload, call))
+            .filter(|overload| fits_shape(overload, call))
             .collect();
         if fitting.is_empty() {
             overloads
@@ -1831,32 +1852,22 @@ impl MemberOverloads<'_> {
         }
     }
 
-    /// Whether `call`'s argument count, labels and argument classes suit
-    /// `overload`'s parameters.
-    fn fits(&self, overload: &SymbolEntry, call: &MemberCall) -> bool {
-        if !call.shape.accepts_symbol(overload) {
-            return false;
-        }
+    /// Whether each argument's class suits its parameter in `overload`.
+    fn arguments_fit(&self, overload: &SymbolEntry, call: &MemberCall) -> bool {
         let type_parameters = self.type_parameters_of(overload);
         let mut position = 0;
         for argument in &call.arguments {
             let parameter_text = match &argument.label {
-                Some(label) => {
-                    let Some(text) = find_named_param_type_in_sig(&overload.params, label) else {
-                        return false;
-                    };
-                    text
-                }
+                Some(label) => find_named_param_type_in_sig(&overload.params, label),
                 None => {
-                    let text = nth_fun_param_type_str(&overload.params, position);
                     position += 1;
-                    let Some(text) = text else {
-                        continue;
-                    };
-                    text
+                    nth_fun_param_type_str(&overload.params, position - 1)
                 }
             };
-            let Some(argument_type) = &argument.value_type else {
+            let Some(parameter_text) = parameter_text else {
+                continue;
+            };
+            let Some(argument_type) = argument.value_type() else {
                 continue;
             };
             let parameter = self.parameter_type(&parameter_text, &type_parameters);
@@ -1895,6 +1906,17 @@ impl MemberOverloads<'_> {
             crate::resolver::class_identity::class_identity(self.indexer, written, scope)
         })
     }
+}
+
+/// Whether `call`'s argument count and labels suit `overload`.
+fn fits_shape(overload: &SymbolEntry, call: &MemberCall) -> bool {
+    let labels_exist = call.arguments.iter().all(|argument| {
+        argument
+            .label
+            .as_ref()
+            .is_none_or(|label| find_named_param_type_in_sig(&overload.params, label).is_some())
+    });
+    call.shape.accepts_symbol(overload) && labels_exist
 }
 
 /// Whether a value of `argument`'s class can be passed as `parameter`. A

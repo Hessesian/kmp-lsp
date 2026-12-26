@@ -1229,3 +1229,56 @@ fn member_overload_with_a_trailing_lambda_follows_argument_class() {
     );
     assert_eq!(fixture.local_class("mapped", 1), class("app", "Result"));
 }
+
+fn argument_typings() -> usize {
+    crate::indexer::infer::deps::ARGUMENT_TYPINGS.with(std::cell::Cell::get)
+}
+
+/// A member call whose overloads agree reads none of its arguments' types.
+#[test]
+fn a_member_call_with_agreeing_overloads_types_no_argument() {
+    let fixture = Fixture::new(
+        "package app\n\
+         class Item\nclass Other\n\
+         class Box {\n\
+         \x20   fun put(value: Item): Item = value\n\
+         \x20   fun store(value: Item): Item = value\n\
+         \x20   fun store(value: Other): Item = Item()\n\
+         }\n\
+         fun use(box: Box) {\n\
+         \x20   val single = box.put(Item())\n\
+         \x20   val agreeing = box.store(Other())\n\
+         \x20   single\n\
+         \x20   agreeing\n\
+         }\n",
+    );
+    let before = argument_typings();
+    assert_eq!(fixture.local_class("single", 1), class("app", "Item"));
+    assert_eq!(fixture.local_class("agreeing", 1), class("app", "Item"));
+    assert_eq!(argument_typings(), before);
+}
+
+/// `derived(f1, .., fN, mapper)` helpers whose anonymous `get()` overrides
+/// each call N other `get()`s on a library class: typing every argument up
+/// front made this exponential in N.
+const DERIVED_FIELDS: &str = include_str!("../../../tests/fixtures/derived_fields.kt");
+
+#[test]
+fn nested_getter_overrides_are_typed_in_bounded_work() {
+    let fixture = Fixture::new(DERIVED_FIELDS);
+    let before = argument_typings();
+    let call = crate::indexer::walk::descendants(fixture.document.tree.root_node())
+        .find(|node| {
+            node.kind() == crate::queries::KIND_CALL_EXPR
+                && node.utf8_text(&fixture.document.bytes) == Ok("source.get()")
+        })
+        .expect("source.get() call");
+    // `Field` is an unindexed library class, so `get()` stays untyped; the
+    // point is that asking terminates after linear work.
+    let resolved = CstQuery::new(call, &fixture.document, &fixture.indexer, &fixture.uri)
+        .expr_type()
+        .resolved();
+    assert!(resolved.is_none());
+    let typings = argument_typings() - before;
+    assert!(typings <= 64, "{typings} argument typings");
+}

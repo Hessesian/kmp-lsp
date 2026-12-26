@@ -117,19 +117,63 @@ impl<T> MemberReturn<T> {
     }
 }
 
-/// One value argument of a call: its label, and its identified type when
-/// one is known.
-#[derive(Debug, Clone)]
-pub(crate) struct CallArgument {
+/// One value argument of a call: its label, and its identified type, which
+/// is inferred only when an overload choice first reads it.
+pub(crate) struct CallArgument<'tree> {
     pub(crate) label: Option<String>,
-    pub(crate) value_type: Option<crate::kotlin_type::ResolvedType>,
+    value_type: std::cell::OnceCell<Option<crate::kotlin_type::ResolvedType>>,
+    infer: Option<ArgumentInference<'tree>>,
+}
+
+type ArgumentInference<'tree> = Box<dyn Fn() -> Option<crate::kotlin_type::ResolvedType> + 'tree>;
+
+impl<'tree> CallArgument<'tree> {
+    /// An argument whose type `infer` gives on first read.
+    pub(crate) fn inferred_by(
+        label: Option<String>,
+        infer: impl Fn() -> Option<crate::kotlin_type::ResolvedType> + 'tree,
+    ) -> CallArgument<'tree> {
+        CallArgument {
+            label,
+            value_type: std::cell::OnceCell::new(),
+            infer: Some(Box::new(infer)),
+        }
+    }
+
+    /// An argument whose type is already known.
+    pub(crate) fn of_type(
+        label: Option<String>,
+        value_type: Option<crate::kotlin_type::ResolvedType>,
+    ) -> CallArgument<'tree> {
+        CallArgument {
+            label,
+            value_type: std::cell::OnceCell::from(value_type),
+            infer: None,
+        }
+    }
+
+    pub(crate) fn value_type(&self) -> Option<&crate::kotlin_type::ResolvedType> {
+        self.value_type
+            .get_or_init(|| {
+                #[cfg(test)]
+                ARGUMENT_TYPINGS.with(|typings| typings.set(typings.get() + 1));
+                self.infer.as_ref().and_then(|infer| infer())
+            })
+            .as_ref()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many call arguments this thread has typed, for cost tests.
+    pub(crate) static ARGUMENT_TYPINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The arguments a member call passes, which choose among overloads.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct MemberCall {
+#[derive(Default)]
+pub(crate) struct MemberCall<'tree> {
     pub(crate) shape: CallShape,
-    pub(crate) arguments: Vec<CallArgument>,
+    pub(crate) arguments: Vec<CallArgument<'tree>>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]

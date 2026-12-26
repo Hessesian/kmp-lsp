@@ -1375,10 +1375,7 @@ fn declared_operator_result<D: InferDeps>(
             trailing_lambda: false,
         },
         arguments: right
-            .map(|right| CallArgument {
-                label: None,
-                value_type: Some(identified(right, deps)),
-            })
+            .map(|right| CallArgument::of_type(None, Some(identified(right, deps))))
             .into_iter()
             .collect(),
     };

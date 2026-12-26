@@ -475,13 +475,14 @@ pub(super) fn resolve_member_type_on(
     })
 }
 
-/// The arguments `call_expr` passes, each typed once, to choose an overload.
-pub(super) fn member_call_of(
-    call_expr: tree_sitter::Node<'_>,
-    bytes: &[u8],
-    deps: &impl InferDeps,
-    uri: &Url,
-) -> MemberCall {
+/// The arguments `call_expr` passes, each typed only if an overload choice
+/// reads it.
+pub(super) fn member_call_of<'tree, D: InferDeps>(
+    call_expr: tree_sitter::Node<'tree>,
+    bytes: &'tree [u8],
+    deps: &'tree D,
+    uri: &'tree Url,
+) -> MemberCall<'tree> {
     let arguments = call_expr
         .find_value_arguments()
         .map(|list| {
@@ -497,23 +498,18 @@ pub(super) fn member_call_of(
     }
 }
 
-fn call_argument(
-    argument: tree_sitter::Node<'_>,
-    bytes: &[u8],
-    deps: &impl InferDeps,
-    uri: &Url,
-) -> CallArgument {
+fn call_argument<'tree, D: InferDeps>(
+    argument: tree_sitter::Node<'tree>,
+    bytes: &'tree [u8],
+    deps: &'tree D,
+    uri: &'tree Url,
+) -> CallArgument<'tree> {
     let mut cursor = argument.walk();
     let expression = argument.named_children(&mut cursor).last();
-    let value_type = expression
-        .and_then(|expression| {
-            super::expr_type::infer_expr_type_resolved(expression, bytes, deps, uri)
-        })
-        .map(|resolved| super::expr_type::identified(&resolved, deps));
-    CallArgument {
-        label: argument.named_arg_label(bytes),
-        value_type,
-    }
+    CallArgument::inferred_by(argument.named_arg_label(bytes), move || {
+        let resolved = super::expr_type::infer_expr_type_resolved(expression?, bytes, deps, uri)?;
+        Some(super::expr_type::identified(&resolved, deps))
+    })
 }
 
 /// The receiver's own type name, capitalised if the inferred string was a
