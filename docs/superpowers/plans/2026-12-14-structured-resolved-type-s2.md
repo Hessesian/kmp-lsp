@@ -13,9 +13,29 @@
 3. No `Local(site)` identity, no typealias expansion. Costs recall only.
 4. No residue counter: with departure 1 it would count only compared types, which cannot answer the sidecar question it exists for. It stays open.
 
-## Known limit
+5. Review rounds on #362 were point fixes; the invariants below replace them. Each holds as a doc comment on `ResolvedType` or in `class_identity.rs`.
+   - **I1** `TypeHead::Class` comes only from `class_identity(written, scope)`, `scope` being the file the text was written in, or from a language rule that fixes the type (literals, `==` `!=` `===`, `<` `>` `<=` `>=`, `is`, `in`, `&&`, `||`, iterating a built-in). Never from how an operand is spelled.
+   - **I2** An operator result depends on operand identities only. Kotlin dispatches on the left operand. Both operands `kotlin` built-ins: the built-in table (`String + anything` is `String`, `Char - Char` is `Int`, `Char + Int` is `Char`). Otherwise the operator member or extension (`plus`, `minus`, `times`, `div`, `rem`, `rangeTo`, `rangeUntil`, `not`, `unaryMinus`, `unaryPlus`) on the left operand's identity, through `resolve_method_return_type_on`. Unknown left, unresolvable operator, disagreeing overloads, or a nullable left operand: Unknown. Prefix `!` follows the same rule.
+   - **I3** A transform keeps an identity once there is one (`bare`, `nullable`, `join`, element and component extraction). A transform that cannot keep it gives Unknown; it never looks the name up again in another file.
+   - **I4** Text is lowered only with the file it was written in. This slice fixes the on-receiver method branch of `infer_member_access_type`; the by-name fallbacks stay, marked `shortcut:`.
+   - **I5** Two types agree only when `same_type` is `Same`, plus an outer-`?` check where it matters. `Undetermined` means no type.
+   - **I6** One built-in name-to-package table, in `src/kotlin_type.rs`, used by `class_identity`, `intrinsic` and `KOTLIN_BUILTIN_TYPES`.
+   - **I7** Each subexpression is inferred once per visit.
+6. Lambda agreement: `infer_expr_type_as_written` returns `ResolvedType`; `ResolvedType::bound_argument` walks declared and written heads in parallel and replaces the text substitution in `type_parameter_bound_by_arguments`.
+7. Two star imports of one name stay unhandled: that is a compile error in Kotlin.
 
-`resolve_same_package` reads `indexer.files` only, so a name written in a `jar:` file gets an identity only if it is a builtin or package-qualified. `#338·6084`/`#338·3128` are therefore fixed for source-declared libraries; compiled JARs behave as today.
+### Order
+
+1. Red tests in `kotlin_type_regression_tests.rs`, committed first. 2. I2 operators. 3. I3 and lambda agreement. 4. I4 on-receiver line. 5. I7 elvis. 6. I6 table. 7. Gates and a self-review grep for `named(`, `intrinsic(`, `to_string() ==`, `last_segment()` comparisons and `with_origin(` feeding `same_type`.
+
+## Known limits
+
+- `resolve_same_package` reads `indexer.files` only, so a name written in a `jar:` file gets an identity only if it is a builtin or package-qualified. `#338·6084`/`#338·3128` are therefore fixed for source-declared libraries; compiled JARs behave as today.
+- Deferred to S3: `find_contextual_type` and `find_var_type` return text, so `repo.items().forEach { it }` and the two-`T` `if` join are still typed in the caller's file (tests `#[ignore = "S3"]`); type parameters are not keyed by owner; the lambda binding's answer is still text looked up in the caller.
+- Deferred to S3/S4: the other `with_origin` callers. The bridge goes in S5.
+- An operator on a nullable left operand is Unknown even where a nullable-receiver extension (`String?.plus`) exists.
+- JVM-only defaults (`Thread`, `Class`, `Object`, `Runnable`) are marked in the table but resolve on every platform: there is no per-file source-set data yet.
+- Star-import ambiguity (two explicit star imports providing one name) is not detected; it belongs to the `Resolution<T>` ambiguity track.
 
 ### Task 1: Identity
 
