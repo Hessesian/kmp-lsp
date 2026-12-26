@@ -19,7 +19,7 @@
    - **I3** A transform keeps an identity once there is one (`bare`, `nullable`, `join`, element and component extraction). A transform that cannot keep it gives Unknown; it never looks the name up again in another file.
    - **I4** Text is lowered only with the file it was written in. This slice fixes the on-receiver method branch of `infer_member_access_type`; the by-name fallbacks stay, marked `shortcut:`.
    - **I5** Two types agree only when `same_type` is `Same`, plus an outer-`?` check where it matters. `Undetermined` means no type.
-   - **I6** One built-in name-to-package table, in `src/kotlin_type.rs`, used by `class_identity`, `intrinsic` and `KOTLIN_BUILTIN_TYPES`.
+   - **I6** One built-in name-to-package table, `KOTLIN_BUILTINS` in `src/kotlin_type.rs`, used by `class_identity`, `intrinsic` and the default-import checks; it replaces `KOTLIN_BUILTIN_TYPES`. A typealias is listed under its Kotlin package (`kotlin.Exception`, not `java.lang`), and its JVM class is the same class. This supersedes Task 1's "the `java.lang` run is `java.lang`".
    - **I7** Each subexpression is inferred once per visit.
 6. Lambda agreement: `infer_expr_type_as_written` returns `ResolvedType`; `ResolvedType::bound_argument` walks declared and written heads in parallel and replaces the text substitution in `type_parameter_bound_by_arguments`.
 7. Two star imports of one name stay unhandled: that is a compile error in Kotlin.
@@ -36,6 +36,11 @@
 - An operator on a nullable left operand is Unknown even where a nullable-receiver extension (`String?.plus`) exists.
 - JVM-only defaults (`Thread`, `Class`, `Object`, `Runnable`) are marked in the table but resolve on every platform: there is no per-file source-set data yet.
 - Star-import ambiguity (two explicit star imports providing one name) is not detected; it belongs to the `Resolution<T>` ambiguity track.
+- A lambda's declared parameter text carries no file, so it is lowered in the caller: a parameter type the caller cannot see binds nothing.
+- Member overloads that declare different returns give no return for every member lookup, not only operators.
+- An operator extension on a built-in (`operator fun Int.plus(Money)`) is not looked up; the receiver lookup is by name.
+- A `for` loop still recognises a collection holder by its spelling, and `extension_get_value_type` matches its receiver by spelling.
+- The table moved to `kotlin_type.rs` unchanged with the I3 step, which needed `Map.Entry`; its contents changed last.
 
 ### Task 1: Identity
 

@@ -1,4 +1,9 @@
 //! Which declaration a written type name stands for.
+//!
+//! The only source of a class identity read from text (I1): `written` is
+//! looked up in `scope`, the file it was written in (I4), never in the file
+//! that happens to use the type. A built-in comes from the one table in
+//! `kotlin_type` (I6), and a typealias is the class it names.
 
 use tower_lsp::lsp_types::{Location, SymbolKind, Url};
 

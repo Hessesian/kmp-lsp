@@ -19,6 +19,23 @@ use crate::StrExt as _;
 /// Deepest type nesting the text parser follows before giving up.
 const MAX_TYPE_NESTING: usize = 64;
 
+/// A Kotlin type as the CST engine infers it.
+///
+/// Invariants (structured-type plan S2):
+/// - I1: a [`TypeHead::Class`] comes only from a class lookup of the written
+///   name in the file it was written in, or from a language rule that fixes
+///   the type ([`Self::intrinsic`]: literals, comparisons, `is`, `in`,
+///   `&&`, `||`, the built-in operator table, iterating a built-in), never
+///   from how an operand is spelled.
+/// - I2: an operator's result depends only on its operands' classes, and
+///   Kotlin dispatches on the left one.
+/// - I3: a transform keeps an identity once there is one; one that cannot
+///   gives [`TypeHead::Unknown`] rather than looking the name up elsewhere.
+/// - I4: text is lowered only with the file it was written in.
+/// - I5: two types agree only when [`Self::same_type`] is `Same`, plus an
+///   outer-`?` check where it matters; `Undetermined` means no type.
+/// - I6: built-in names come from the one [`KOTLIN_BUILTINS`] table.
+/// - I7: inference visits each subexpression once.
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedType {
     head: TypeHead,

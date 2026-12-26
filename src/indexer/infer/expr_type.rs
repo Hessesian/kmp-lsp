@@ -139,15 +139,16 @@ fn infer_expr_type_at_depth(
         crate::util::report_cst_depth_exceeded!("infer_expr_type_at_depth", node);
         return None;
     }
-    let named = |name: &str| ResolvedType::intrinsic(name, uri);
+    // I1: a literal's or a comparison's type is fixed by the language.
+    let intrinsic = |name: &str| ResolvedType::intrinsic(name, uri);
     match node.kind() {
-        KIND_INTEGER_LITERAL => Some(named("Int")),
-        KIND_LONG_LITERAL => Some(named("Long")),
-        KIND_REAL_LITERAL => infer_real_literal(node, bytes).map(named),
-        KIND_STRING_LITERAL | KIND_MULTILINE_STRING_LITERAL => Some(named("String")),
-        KIND_BOOLEAN_LITERAL => Some(named("Boolean")),
-        KIND_NULL_LITERAL => Some(named("Nothing").nullable()),
-        KIND_CHARACTER_LITERAL => Some(named("Char")),
+        KIND_INTEGER_LITERAL => Some(intrinsic("Int")),
+        KIND_LONG_LITERAL => Some(intrinsic("Long")),
+        KIND_REAL_LITERAL => infer_real_literal(node, bytes).map(intrinsic),
+        KIND_STRING_LITERAL | KIND_MULTILINE_STRING_LITERAL => Some(intrinsic("String")),
+        KIND_BOOLEAN_LITERAL => Some(intrinsic("Boolean")),
+        KIND_NULL_LITERAL => Some(intrinsic("Nothing").nullable()),
+        KIND_CHARACTER_LITERAL => Some(intrinsic("Char")),
         k if k == KIND_SIMPLE_IDENT || k == KIND_TYPE_IDENT => {
             infer_ident_type(node, bytes, deps, uri, depth)
         }
@@ -159,7 +160,7 @@ fn infer_expr_type_at_depth(
             || k == KIND_DISJUNCTION_EXPR
             || k == KIND_CONJUNCTION_EXPR =>
         {
-            Some(named("Boolean"))
+            Some(intrinsic("Boolean"))
         }
         k if k == KIND_PREFIX_EXPR => infer_prefix_expr_type(node, bytes, deps, uri, depth),
         k if k == KIND_AS_EXPR => infer_as_expr_type(node, bytes, uri),
@@ -865,6 +866,8 @@ fn infer_get_value_type(
     if substitutes_nothing {
         return is_class(&identified(&value_type, deps)).then_some(value_type);
     }
+    // shortcut: a substituted value is text, so it is lowered in both files
+    // and must agree; upgrade when substitution keeps each part's scope (S3).
     let (value_text, written_in) = with_origin(&value_type, uri);
     let in_caller = identified(&lower(&value_text, uri), deps);
     let from_getter = identified(&lower(&value_text, &written_in), deps);
