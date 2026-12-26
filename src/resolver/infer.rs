@@ -1,8 +1,12 @@
 use tower_lsp::lsp_types::{Location, Position, SymbolKind, Url};
 
+use crate::indexer::infer::args::find_named_param_type_in_sig;
+use crate::indexer::infer::deps::{MemberCall, MemberReturn};
+use crate::indexer::infer::sig::nth_fun_param_type_str;
 use crate::indexer::{infer_local_type_at, BindingType, Indexer, InferDeps};
+use crate::kotlin_type::{ResolvedType, TypeHead, TypeScope};
 use crate::node_ext::NodeExt;
-use crate::types::FileData;
+use crate::types::{FileData, SymbolEntry};
 use crate::StrExt;
 
 use super::ensure_file_data;
@@ -1690,7 +1694,8 @@ pub(crate) fn find_method_return_type(
     method_name: &str,
     from_uri: Option<&Url>,
 ) -> Option<String> {
-    find_method_return_type_declared(indexer, type_name, method_name, from_uri)
+    find_method_return_type_declared(indexer, type_name, method_name, from_uri, None)
+        .declared()
         .map(|declared| declared.type_name)
 }
 
@@ -1700,8 +1705,27 @@ pub(crate) fn find_method_return_type_declared(
     type_name: &str,
     method_name: &str,
     from_uri: Option<&Url>,
-) -> Option<DeclaredReturn> {
-    find_method_return_type_declared_scoped(indexer, type_name, method_name, from_uri, from_uri)
+    call: Option<&MemberCall>,
+) -> MemberReturn<DeclaredReturn> {
+    let class_scope = from_uri;
+    find_method_return_type_declared_scoped(
+        indexer,
+        type_name,
+        method_name,
+        MemberScope {
+            class_scope,
+            from_uri,
+        },
+        call,
+    )
+}
+
+/// Where a member lookup reads names: the file the class NAME resolves in,
+/// and the caller, whose extensions are in scope.
+#[derive(Clone, Copy)]
+struct MemberScope<'a> {
+    class_scope: Option<&'a Url>,
+    from_uri: Option<&'a Url>,
 }
 
 /// [`find_method_return_type_declared`] for a class whose NAME resolves in
@@ -1711,58 +1735,242 @@ fn find_method_return_type_declared_scoped(
     indexer: &Indexer,
     type_name: &str,
     method_name: &str,
-    class_scope: Option<&Url>,
-    from_uri: Option<&Url>,
-) -> Option<DeclaredReturn> {
+    scope: MemberScope<'_>,
+    call: Option<&MemberCall>,
+) -> MemberReturn<DeclaredReturn> {
+    let MemberScope {
+        class_scope,
+        from_uri,
+    } = scope;
     let type_base = type_name.last_segment();
 
     // Extension functions take precedence over member functions.
     if let Some(declared) =
         find_extension_fn_return_type_declared(indexer, type_base, method_name, from_uri)
     {
-        return Some(declared);
+        return MemberReturn::Declared(declared);
     }
 
     // Then member functions of the `type_base` that `class_scope` names: dozens
     // of features each declare their own same-named `TextsInteractor`.
     let classes = reachable_workspace_class_candidates(indexer, type_base, class_scope);
-    classes.iter().find_map(|location| {
-        let file_data = indexer.files.get(location.uri.as_str())?;
-        for symbol in &file_data.symbols {
-            if symbol.name != method_name {
+    // The first class that declares the member decides, even when its
+    // overloads leave the return open.
+    classes
+        .iter()
+        .map(|location| member_return_in_class(indexer, location, type_base, method_name, call))
+        .find(|found| !matches!(found, MemberReturn::NotDeclared))
+        .unwrap_or(MemberReturn::NotDeclared)
+}
+
+/// The return the `method_name` overloads of the class at `location` agree on.
+fn member_return_in_class(
+    indexer: &Indexer,
+    location: &Location,
+    type_base: &str,
+    method_name: &str,
+    call: Option<&MemberCall>,
+) -> MemberReturn<DeclaredReturn> {
+    let Some(file_data) = indexer.files.get(location.uri.as_str()) else {
+        return MemberReturn::NotDeclared;
+    };
+    let overloads: Vec<&SymbolEntry> = file_data
+        .symbols
+        .iter()
+        .filter(|symbol| is_member_function(symbol, method_name, type_base))
+        .collect();
+    let callable = MemberOverloads {
+        indexer,
+        file_data: &file_data,
+        uri: &location.uri,
+        type_base,
+    };
+    let chosen = callable.chosen_by(overloads, call);
+    let mut overloads = chosen
+        .into_iter()
+        .filter_map(|symbol| member_declared_return(indexer, &file_data, &location.uri, symbol));
+    let Some(first) = overloads.next() else {
+        return MemberReturn::NotDeclared;
+    };
+    let overloads_agree = overloads.all(|other| other.type_name == first.type_name);
+    if overloads_agree {
+        MemberReturn::Declared(first)
+    } else {
+        MemberReturn::Ambiguous
+    }
+}
+
+/// The overloads of one class's member, and what reads their parameters.
+struct MemberOverloads<'a> {
+    indexer: &'a Indexer,
+    file_data: &'a FileData,
+    uri: &'a Url,
+    type_base: &'a str,
+}
+
+impl MemberOverloads<'_> {
+    /// The overloads `call` could call: all of them without a call, or when
+    /// none fits, so an unreadable signature never hides a member.
+    fn chosen_by<'symbol>(
+        &self,
+        overloads: Vec<&'symbol SymbolEntry>,
+        call: Option<&MemberCall>,
+    ) -> Vec<&'symbol SymbolEntry> {
+        let Some(call) = call else {
+            return overloads;
+        };
+        let fitting: Vec<&SymbolEntry> = overloads
+            .iter()
+            .copied()
+            .filter(|overload| self.fits(overload, call))
+            .collect();
+        if fitting.is_empty() {
+            overloads
+        } else {
+            fitting
+        }
+    }
+
+    /// Whether `call`'s argument count, labels and argument classes suit
+    /// `overload`'s parameters.
+    fn fits(&self, overload: &SymbolEntry, call: &MemberCall) -> bool {
+        if !call.shape.accepts_symbol(overload) {
+            return false;
+        }
+        let type_parameters = self.type_parameters_of(overload);
+        let mut position = 0;
+        for argument in &call.arguments {
+            let parameter_text = match &argument.label {
+                Some(label) => {
+                    let Some(text) = find_named_param_type_in_sig(&overload.params, label) else {
+                        return false;
+                    };
+                    text
+                }
+                None => {
+                    let text = nth_fun_param_type_str(&overload.params, position);
+                    position += 1;
+                    let Some(text) = text else {
+                        continue;
+                    };
+                    text
+                }
+            };
+            let Some(argument_type) = &argument.value_type else {
                 continue;
-            }
-            if !matches!(
-                symbol.kind,
-                SymbolKind::FUNCTION | SymbolKind::METHOD | SymbolKind::OPERATOR
-            ) {
-                continue;
-            }
-            if symbol.container.as_deref() != Some(type_base) {
-                continue;
-            }
-            // Try detail first; fall back to source lines when detail is truncated.
-            let mut nullability = extract_return_nullability_from_detail(&symbol.detail);
-            let declared_type = extract_return_type_from_detail(&symbol.detail)
-                .or_else(|| {
-                    // detail may be truncated (120 char limit) — try the source lines.
-                    let start_line = symbol.selection_start() as usize;
-                    let full_sig = crate::indexer::collect_signature(&file_data.lines, start_line);
-                    nullability = extract_return_nullability_from_detail(&full_sig);
-                    extract_return_type_from_detail(&full_sig)
-                })
-                .map(|type_name| (type_name, location.uri.clone()))
-                // No declared type at all: the body's type, or `Unit`.
-                .or_else(|| infer_undeclared_return_type(indexer, &location.uri, symbol));
-            if let Some((type_name, written_in)) = declared_type {
-                return Some(DeclaredReturn {
-                    type_name,
-                    declared_in: Some(written_in),
-                    nullability,
-                });
+            };
+            let parameter = self.parameter_type(&parameter_text, &type_parameters);
+            if !argument_fits(self.indexer, &parameter, argument_type) {
+                return false;
             }
         }
-        None
+        true
+    }
+
+    /// The overload's own type parameters and its class's.
+    fn type_parameters_of(&self, overload: &SymbolEntry) -> Vec<String> {
+        let class = self.file_data.symbols.iter().find(|symbol| {
+            symbol.name == self.type_base
+                && matches!(
+                    symbol.kind,
+                    SymbolKind::CLASS | SymbolKind::INTERFACE | SymbolKind::OBJECT
+                )
+        });
+        let class_parameters = class.map(|class| class.type_params()).unwrap_or_default();
+        overload
+            .type_params()
+            .iter()
+            .chain(class_parameters)
+            .cloned()
+            .collect()
+    }
+
+    /// A parameter's type, read where the overload was written (I4).
+    fn parameter_type(&self, text: &str, type_parameters: &[String]) -> ResolvedType {
+        let scope = TypeScope {
+            file: self.uri,
+            type_parameters,
+        };
+        ResolvedType::from_declaration_text(text, &scope).identified(&|written, scope| {
+            crate::resolver::class_identity::class_identity(self.indexer, written, scope)
+        })
+    }
+}
+
+/// Whether a value of `argument`'s class can be passed as `parameter`. A
+/// type parameter or a type with no known class takes anything.
+fn argument_fits(indexer: &Indexer, parameter: &ResolvedType, argument: &ResolvedType) -> bool {
+    let (
+        TypeHead::Class {
+            identity: parameter_class,
+            ..
+        },
+        TypeHead::Class {
+            identity: argument_class,
+            ..
+        },
+    ) = (parameter.head(), argument.head())
+    else {
+        return true;
+    };
+    let is_any = parameter_class.parts() == ("kotlin", "Any");
+    if parameter_class == argument_class || is_any {
+        return true;
+    }
+    let final_supertypes = argument_class
+        .kotlin_name()
+        .and_then(crate::kotlin_type::final_builtin_supertypes);
+    if let Some(supertypes) = final_supertypes {
+        return parameter_class
+            .kotlin_name()
+            .is_some_and(|name| supertypes.contains(&name));
+    }
+    // shortcut: subtyping is walked by class name from the argument's file;
+    // upgrade when supertypes are keyed by identity.
+    let argument_scope = argument.written_in().map(Url::as_str).unwrap_or_default();
+    let agreement = super::hierarchy::receiver_type_agreement(
+        indexer,
+        argument_class.parts().1.last_segment(),
+        argument_scope,
+        parameter_class.parts().1.last_segment(),
+        0,
+    );
+    agreement != super::ReceiverTypeAgreement::Unrelated
+}
+
+fn is_member_function(symbol: &SymbolEntry, method_name: &str, type_base: &str) -> bool {
+    let is_function = matches!(
+        symbol.kind,
+        SymbolKind::FUNCTION | SymbolKind::METHOD | SymbolKind::OPERATOR
+    );
+    symbol.name == method_name && is_function && symbol.container.as_deref() == Some(type_base)
+}
+
+/// The return type `symbol` declares, or its body's type, or `Unit`.
+fn member_declared_return(
+    indexer: &Indexer,
+    file_data: &FileData,
+    uri: &Url,
+    symbol: &SymbolEntry,
+) -> Option<DeclaredReturn> {
+    // Try detail first; fall back to source lines when detail is truncated.
+    let mut nullability = extract_return_nullability_from_detail(&symbol.detail);
+    let declared_type = extract_return_type_from_detail(&symbol.detail)
+        .or_else(|| {
+            // detail may be truncated (120 char limit) — try the source lines.
+            let start_line = symbol.selection_start() as usize;
+            let full_sig = crate::indexer::collect_signature(&file_data.lines, start_line);
+            nullability = extract_return_nullability_from_detail(&full_sig);
+            extract_return_type_from_detail(&full_sig)
+        })
+        .map(|type_name| (type_name, uri.clone()))
+        // No declared type at all: the body's type, or `Unit`.
+        .or_else(|| infer_undeclared_return_type(indexer, uri, symbol));
+    let (type_name, written_in) = declared_type?;
+    Some(DeclaredReturn {
+        type_name,
+        declared_in: Some(written_in),
+        nullability,
     })
 }
 
@@ -2197,7 +2405,8 @@ pub(crate) fn find_method_return_type_via_supertypes_declared(
     class_name: &str,
     method_name: &str,
     from_uri: Option<&Url>,
-) -> Option<DeclaredReturn> {
+    call: Option<&MemberCall>,
+) -> MemberReturn<DeclaredReturn> {
     // Strip generics AND any qualifying package prefix — `class_base` is
     // matched against bare symbol names below.
     let class_base = class_name.dotted_ident_prefix().last_segment().to_owned();
@@ -2205,15 +2414,18 @@ pub(crate) fn find_method_return_type_via_supertypes_declared(
     reachable_class_candidates(indexer, &class_base, from_uri)
         .into_iter()
         .take(crate::indexer::MAX_BY_NAME_DEFS)
-        .find_map(|loc| {
+        .map(|loc| {
             find_method_return_type_via_class_hierarchy(
                 indexer,
                 &class_base,
                 loc.uri.as_str(),
                 method_name,
                 from_uri,
+                call,
             )
         })
+        .find(|found| !matches!(found, MemberReturn::NotDeclared))
+        .unwrap_or(MemberReturn::NotDeclared)
 }
 
 /// Walk every ancestor of `class_base` (declared at `class_uri`) via
@@ -2236,14 +2448,15 @@ fn find_method_return_type_via_class_hierarchy(
     class_uri: &str,
     method_name: &str,
     from_uri: Option<&Url>,
-) -> Option<DeclaredReturn> {
+    call: Option<&MemberCall>,
+) -> MemberReturn<DeclaredReturn> {
     use crate::types::CallerContext;
 
     let caller = CallerContext {
         uri: from_uri.map(Url::as_str),
         cursor_line: None,
     };
-    let hits: Vec<(String, DeclaredReturn)> = walk_hierarchy(
+    let hits: Vec<(String, MemberReturn<DeclaredReturn>)> = walk_hierarchy(
         indexer,
         class_base,
         class_uri,
@@ -2253,19 +2466,28 @@ fn find_method_return_type_via_class_hierarchy(
         |indexer, super_name, super_uri, _caller| {
             let ancestor_scope = Url::parse(super_uri).ok();
             let class_scope = ancestor_scope.as_ref().or(from_uri);
-            find_method_return_type_declared_scoped(
+            let scope = MemberScope {
+                class_scope,
+                from_uri,
+            };
+            match find_method_return_type_declared_scoped(
                 indexer,
                 super_name,
                 method_name,
-                class_scope,
-                from_uri,
-            )
-            .map(|declared| (super_name.to_owned(), declared))
-            .into_iter()
-            .collect()
+                scope,
+                call,
+            ) {
+                MemberReturn::NotDeclared => Vec::new(),
+                found => vec![(super_name.to_owned(), found)],
+            }
         },
     );
-    let (super_name, declared) = hits.into_iter().next()?;
+    let Some((super_name, found)) = hits.into_iter().next() else {
+        return MemberReturn::NotDeclared;
+    };
+    let MemberReturn::Declared(declared) = found else {
+        return found;
+    };
     let substituted = substitute_direct_supertype_args(
         indexer,
         class_uri,
@@ -2274,9 +2496,9 @@ fn find_method_return_type_via_class_hierarchy(
         &declared.type_name,
     );
     if substituted == declared.type_name {
-        return Some(declared);
+        return MemberReturn::Declared(declared);
     }
-    Some(DeclaredReturn {
+    MemberReturn::Declared(DeclaredReturn {
         type_name: substituted,
         declared_in: Url::parse(class_uri).ok(),
         nullability: ReturnNullability::Unknown,

@@ -16,9 +16,9 @@
 //! | `comparison_expression`   | `Boolean`              |
 //! | `disjunction_expression`  | `Boolean`              |
 //! | `conjunction_expression`  | `Boolean`              |
-//! | `prefix_expression` (`!`) | `Boolean`              |
+//! | `prefix_expression`       | the operand's operator |
 //! | `if_expression`           | type when both branches agree |
-//! | `range_expression` (int)  | `IntRange`             |
+//! | range and arithmetic      | the left operand's operator |
 //! | `as_expression` (`as`/`as?`) | the cast's own target type |
 //! | `simple_identifier`       | variable type from index |
 //! | `type_identifier`         | variable type from index |
@@ -49,11 +49,11 @@ use super::chain::{
     resolve_field_type_on, resolve_method_return_type_on, trailing_lambda_last_expression,
 };
 use super::cst_symbol::{local_binding_at, local_binding_of, DestructuredValue, LocalBinding};
-use super::deps::{CallShape, InferDeps, ReceiverCall};
+use super::deps::{CallArgument, CallShape, InferDeps, MemberCall, MemberReturn, ReceiverCall};
 use super::lambda::LAMBDA_RESULT_FNS;
 use super::type_subst::build_ext_fn_type_subst;
 use crate::detail_text::ReturnNullability;
-use crate::kotlin_type::{ResolvedType, TypeHead, TypeScope};
+use crate::kotlin_type::{ClassIdentity, ResolvedType, TypeEquality, TypeHead, TypeScope};
 
 // ─── public API ───────────────────────────────────────────────────────────────
 
@@ -139,15 +139,16 @@ fn infer_expr_type_at_depth(
         crate::util::report_cst_depth_exceeded!("infer_expr_type_at_depth", node);
         return None;
     }
-    let named = |name: &str| ResolvedType::named(name, uri);
+    // I1: a literal's or a comparison's type is fixed by the language.
+    let intrinsic = |name: &str| ResolvedType::intrinsic(name, uri);
     match node.kind() {
-        KIND_INTEGER_LITERAL => Some(named("Int")),
-        KIND_LONG_LITERAL => Some(named("Long")),
-        KIND_REAL_LITERAL => infer_real_literal(node, bytes).map(named),
-        KIND_STRING_LITERAL | KIND_MULTILINE_STRING_LITERAL => Some(named("String")),
-        KIND_BOOLEAN_LITERAL => Some(named("Boolean")),
-        KIND_NULL_LITERAL => Some(named("Nothing").nullable()),
-        KIND_CHARACTER_LITERAL => Some(named("Char")),
+        KIND_INTEGER_LITERAL => Some(intrinsic("Int")),
+        KIND_LONG_LITERAL => Some(intrinsic("Long")),
+        KIND_REAL_LITERAL => infer_real_literal(node, bytes).map(intrinsic),
+        KIND_STRING_LITERAL | KIND_MULTILINE_STRING_LITERAL => Some(intrinsic("String")),
+        KIND_BOOLEAN_LITERAL => Some(intrinsic("Boolean")),
+        KIND_NULL_LITERAL => Some(intrinsic("Nothing").nullable()),
+        KIND_CHARACTER_LITERAL => Some(intrinsic("Char")),
         k if k == KIND_SIMPLE_IDENT || k == KIND_TYPE_IDENT => {
             infer_ident_type(node, bytes, deps, uri, depth)
         }
@@ -159,17 +160,13 @@ fn infer_expr_type_at_depth(
             || k == KIND_DISJUNCTION_EXPR
             || k == KIND_CONJUNCTION_EXPR =>
         {
-            Some(named("Boolean"))
+            Some(intrinsic("Boolean"))
         }
-        k if k == KIND_PREFIX_EXPR => infer_prefix_expr_type(node, bytes).map(named),
+        k if k == KIND_PREFIX_EXPR => infer_prefix_expr_type(node, bytes, deps, uri, depth),
         k if k == KIND_AS_EXPR => infer_as_expr_type(node, bytes, uri),
         k if k == KIND_IF_EXPR => infer_if_expr_type(node, bytes, deps, uri, depth),
-        k if k == KIND_RANGE_EXPR => {
-            infer_range_expr_type(node, bytes, deps, uri, depth).map(named)
-        }
-        k if k == KIND_ADDITIVE_EXPR || k == KIND_MULTIPLICATIVE_EXPR => {
-            infer_arithmetic_expr_type(node, bytes, deps, uri, depth)
-                .map(|type_name| named(&type_name))
+        k if k == KIND_RANGE_EXPR || k == KIND_ADDITIVE_EXPR || k == KIND_MULTIPLICATIVE_EXPR => {
+            infer_binary_operator_type(node, bytes, deps, uri, depth)
         }
         k if k == KIND_PARENTHESIZED_EXPR => {
             infer_parenthesized_expr_type(node, bytes, deps, uri, depth)
@@ -192,28 +189,111 @@ fn infer_elvis_type(
     depth: usize,
     form: TypeTextForm,
 ) -> Option<ResolvedType> {
+    infer_elvis_forms(node, bytes, deps, uri, depth)?.in_form(form)
+}
+
+/// A type in both forms an expression reports it, from one inference (I7).
+struct BothForms {
+    as_written: ResolvedType,
+    /// `None` when the bare name has no head to report (a function type).
+    bare_name: Option<ResolvedType>,
+}
+
+impl BothForms {
+    fn in_form(self, form: TypeTextForm) -> Option<ResolvedType> {
+        match form {
+            TypeTextForm::AsWritten => Some(self.as_written),
+            TypeTextForm::BareName => self.bare_name,
+        }
+    }
+
+    fn with_nullability(self, is_nullable: bool) -> BothForms {
+        let apply = |resolved: ResolvedType| {
+            if is_nullable {
+                resolved.nullable()
+            } else {
+                resolved.without_null()
+            }
+        };
+        BothForms {
+            as_written: apply(self.as_written),
+            bare_name: self.bare_name.map(apply),
+        }
+    }
+}
+
+/// [`infer_elvis_type`] in both forms, each operand inferred once.
+fn infer_elvis_forms(
+    node: Node<'_>,
+    bytes: &[u8],
+    deps: &impl InferDeps,
+    uri: &Url,
+    depth: usize,
+) -> Option<BothForms> {
     let mut cursor = node.walk();
     let mut operands = node.named_children(&mut cursor);
     let left = operands.next()?;
     let right = operands.last()?;
-    let non_null_left = infer_initializer_type(left, bytes, deps, uri, depth + 1)?.without_null();
-    let (left_written, left_uri) = with_origin(&non_null_left, uri);
-    let right_agrees = is_nothing_typed(right, bytes, deps, uri)
-        || (reports_its_nullability(right, bytes, deps, uri, depth + 1)
-            && infer_initializer_type(right, bytes, deps, uri, depth + 1).is_some_and(|right| {
-                let (right_written, right_uri) = with_origin(&right, uri);
-                right_written == left_written
-                    && (left_uri == right_uri
-                        || deps.same_type_in_scopes(&left_written, &left_uri, &right_uri))
-            }));
-    if !right_agrees {
+    let left_forms = infer_both_forms(left, bytes, deps, uri, depth + 1)?;
+    let non_null_left = left_forms.as_written.without_null();
+    let is_nullable = if is_nothing_typed(right, bytes, deps, uri) {
+        false
+    } else if reports_its_nullability(right, bytes, deps, uri, depth + 1) {
+        let right_type = infer_initializer_type(right, bytes, deps, uri, depth + 1)?;
+        joined(&non_null_left, &right_type, deps)?.is_nullable()
+    } else {
+        return None;
+    };
+    Some(left_forms.with_nullability(is_nullable))
+}
+
+/// `expression`'s type as written and as an expression reports it.
+fn infer_both_forms(
+    expression: Node<'_>,
+    bytes: &[u8],
+    deps: &impl InferDeps,
+    uri: &Url,
+    depth: usize,
+) -> Option<BothForms> {
+    if depth >= crate::util::MAX_CST_DESCENT_DEPTH {
+        crate::util::report_cst_depth_exceeded!("infer_both_forms", expression);
         return None;
     }
-    match form {
-        TypeTextForm::AsWritten => Some(non_null_left),
-        TypeTextForm::BareName => infer_expr_type_at_depth(left, bytes, deps, uri, depth + 1)
-            .map(|left_type| left_type.without_null()),
+    match expression.kind() {
+        KIND_SIMPLE_IDENT => {
+            let typed = infer_ident_typed(expression, bytes, deps, uri, depth)?;
+            Some(BothForms {
+                bare_name: typed.clone().in_form(TypeTextForm::BareName),
+                as_written: typed.in_form(TypeTextForm::AsWritten)?,
+            })
+        }
+        KIND_ELVIS_EXPR => infer_elvis_forms(expression, bytes, deps, uri, depth),
+        KIND_PARENTHESIZED_EXPR => {
+            infer_both_forms(expression.named_child(0)?, bytes, deps, uri, depth + 1)
+        }
+        _ => {
+            let resolved = infer_expr_type_at_depth(expression, bytes, deps, uri, depth)?;
+            Some(BothForms {
+                as_written: resolved.clone(),
+                bare_name: Some(resolved),
+            })
+        }
     }
+}
+
+/// The one type both sides have, `None` when they are not the same class.
+fn joined(
+    left: &ResolvedType,
+    right: &ResolvedType,
+    deps: &impl InferDeps,
+) -> Option<ResolvedType> {
+    let joined = identified(left, deps).join(&identified(right, deps));
+    (!matches!(joined.head(), TypeHead::Unknown)).then_some(joined)
+}
+
+/// `resolved` with its class names looked up, ready to be compared.
+pub(super) fn identified(resolved: &ResolvedType, deps: &impl InferDeps) -> ResolvedType {
+    resolved.identified(&|written, scope| deps.class_identity(written, scope))
 }
 
 /// Whether the type `infer_initializer_type` gives `expression` says if it
@@ -376,6 +456,36 @@ fn infer_ident_type_in_form(
     depth: usize,
     form: TypeTextForm,
 ) -> Option<ResolvedType> {
+    infer_ident_typed(node, bytes, deps, uri, depth)?.in_form(form)
+}
+
+/// Where an identifier's type comes from, which decides how it is reported.
+#[derive(Clone)]
+enum IdentType {
+    /// A declaration's type: an expression reports its bare name.
+    Declared(ResolvedType),
+    /// A lambda parameter's contextual type, or a class name standing for
+    /// itself: reported as is in either form.
+    Fixed(ResolvedType),
+}
+
+impl IdentType {
+    fn in_form(self, form: TypeTextForm) -> Option<ResolvedType> {
+        match (self, form) {
+            (IdentType::Declared(declared), TypeTextForm::BareName) => declared.bare(),
+            (IdentType::Declared(resolved), TypeTextForm::AsWritten)
+            | (IdentType::Fixed(resolved), _) => Some(resolved),
+        }
+    }
+}
+
+fn infer_ident_typed(
+    node: Node<'_>,
+    bytes: &[u8],
+    deps: &impl InferDeps,
+    uri: &Url,
+    depth: usize,
+) -> Option<IdentType> {
     let name = node.utf8_text_owned(bytes)?;
     let start = node.start_position();
     let col = crate::text_utils::ts_byte_col_to_utf16(bytes, &[], start.row, start.column);
@@ -391,7 +501,7 @@ fn infer_ident_type_in_form(
     );
     if !binding_states_its_own_type {
         if let Some(inferred) = deps.find_contextual_type(&name, uri, start.row, col) {
-            return Some(lower(&inferred, uri));
+            return Some(IdentType::Fixed(lower(&inferred, uri)));
         }
     }
     let declared = match infer_binding_type(binding, bytes, deps, uri, depth) {
@@ -402,13 +512,11 @@ fn infer_ident_type_in_form(
             .map(|type_text| lower(&type_text, uri)),
     };
     if let Some(declared) = declared {
-        return match form {
-            TypeTextForm::BareName => declared.bare(),
-            TypeTextForm::AsWritten => Some(declared),
-        };
+        return Some(IdentType::Declared(declared));
     }
     if name.starts_with_uppercase() && deps.has_type_definition(&name) {
-        return Some(ResolvedType::named(&name, uri));
+        // I1: a class name used as a value, resolved where it is written.
+        return Some(IdentType::Fixed(ResolvedType::named(&name, uri)));
     }
     None
 }
@@ -481,7 +589,8 @@ fn infer_binding_type(
                     infer_iterated_element_type(iterable, bytes, deps, uri, depth + 1)
                 }
             };
-            whole_type.and_then(|whole_type| destructured_component_type(&whole_type, component))
+            whole_type
+                .and_then(|whole_type| destructured_component_type(&whole_type, component, deps))
         }
         LocalBinding::Untyped => None,
         LocalBinding::NotLocal => return BindingType::NotLocal,
@@ -501,7 +610,7 @@ fn infer_iterated_element_type(
     depth: usize,
 ) -> Option<ResolvedType> {
     let iterable_type = infer_initializer_type(iterable, bytes, deps, uri, depth)?;
-    iterated_element_type(&iterable_type)
+    iterated_element_type(&iterable_type, deps)
 }
 
 /// The type of the `component`-th (0-based) `componentN()` of `whole_type`,
@@ -512,15 +621,13 @@ fn infer_iterated_element_type(
 fn destructured_component_type(
     whole_type: &ResolvedType,
     component: usize,
+    deps: &impl InferDeps,
 ) -> Option<ResolvedType> {
-    let holder = whole_type.bare()?.to_string();
-    let arity = match without_collections_package(&holder) {
-        "Map.Entry" | "MutableMap.MutableEntry" => 2,
-        _ => match holder.last_segment() {
-            "Pair" => 2,
-            "Triple" => 3,
-            _ => return None,
-        },
+    let holder = class_of(whole_type, deps)?;
+    let arity = match holder.parts() {
+        ("kotlin", "Pair") | ("kotlin.collections", "Map.Entry" | "MutableMap.MutableEntry") => 2,
+        ("kotlin", "Triple") => 3,
+        _ => return None,
     };
     if whole_type.arguments().len() != arity {
         return None;
@@ -528,40 +635,29 @@ fn destructured_component_type(
     whole_type.read_argument(component)
 }
 
-fn without_collections_package(type_path: &str) -> &str {
-    type_path
-        .strip_prefix("kotlin.collections.")
-        .unwrap_or(type_path)
-}
-
 /// The element a `for` loop reads from an iterable of type `iterable_type`:
 /// a range's or primitive array's scalar, a map's `Map.Entry<K, V>`, or a
 /// collection's type argument. Unknown for anything else.
-fn iterated_element_type(iterable_type: &ResolvedType) -> Option<ResolvedType> {
-    let holder = iterable_type.bare()?.to_string();
-    let scalar = match holder.last_segment() {
-        "IntRange" | "IntProgression" | "IntArray" => Some("Int"),
-        "LongRange" | "LongProgression" | "LongArray" => Some("Long"),
-        "CharRange" | "CharProgression" | "CharArray" => Some("Char"),
-        "BooleanArray" => Some("Boolean"),
-        "ByteArray" => Some("Byte"),
-        "ShortArray" => Some("Short"),
-        "FloatArray" => Some("Float"),
-        "DoubleArray" => Some("Double"),
-        _ => None,
-    };
-    if let Some(scalar) = scalar {
-        let written_in = iterable_type.written_in()?;
-        return Some(ResolvedType::named(scalar, written_in));
+fn iterated_element_type(
+    iterable_type: &ResolvedType,
+    deps: &impl InferDeps,
+) -> Option<ResolvedType> {
+    let holder = class_of(iterable_type, deps);
+    let written_in = iterable_type.written_in()?;
+    if let Some(scalar) = holder.as_ref().and_then(iterated_scalar) {
+        // I1: iterating a built-in range or array fixes the element's class.
+        return Some(ResolvedType::intrinsic(scalar, written_in));
     }
-    let is_map = matches!(
-        holder.last_segment(),
-        "Map" | "MutableMap" | "HashMap" | "LinkedHashMap" | "ImmutableMap" | "PersistentMap"
-    );
-    if is_map {
-        return iterable_type.with_path("Map.Entry");
+    if holder.as_ref().is_some_and(is_map_class) {
+        // I1, I3: a map iterates as the built-in entry of its own arguments.
+        let arguments = iterable_type.arguments().to_vec();
+        return (!arguments.is_empty())
+            .then(|| ResolvedType::intrinsic("Map.Entry", written_in).with_arguments(arguments));
     }
-    if !crate::detail_text::is_collection_constructor(&holder) {
+    // shortcut: a collection is still recognised by its spelling, not its
+    // class; upgrade when supertypes are walked by identity.
+    let holder_name = iterable_type.bare()?.to_string();
+    if !crate::detail_text::is_collection_constructor(&holder_name) {
         return None;
     }
     // The loop variable keeps the argument as written, qualification and `?`
@@ -570,6 +666,38 @@ fn iterated_element_type(iterable_type: &ResolvedType) -> Option<ResolvedType> {
     let names_a_type =
         element.function().is_some() || element.type_path().last_segment().starts_with_uppercase();
     names_a_type.then_some(element)
+}
+
+/// The scalar a built-in range or primitive array holds.
+fn iterated_scalar(holder: &ClassIdentity) -> Option<&'static str> {
+    match holder.parts() {
+        ("kotlin.ranges", "IntRange" | "IntProgression") | ("kotlin", "IntArray") => Some("Int"),
+        ("kotlin.ranges", "LongRange" | "LongProgression") | ("kotlin", "LongArray") => {
+            Some("Long")
+        }
+        ("kotlin.ranges", "CharRange" | "CharProgression") | ("kotlin", "CharArray") => {
+            Some("Char")
+        }
+        ("kotlin", "BooleanArray") => Some("Boolean"),
+        ("kotlin", "ByteArray") => Some("Byte"),
+        ("kotlin", "ShortArray") => Some("Short"),
+        ("kotlin", "FloatArray") => Some("Float"),
+        ("kotlin", "DoubleArray") => Some("Double"),
+        _ => None,
+    }
+}
+
+fn is_map_class(holder: &ClassIdentity) -> bool {
+    matches!(
+        holder.parts(),
+        (
+            "kotlin.collections",
+            "Map" | "MutableMap" | "HashMap" | "LinkedHashMap"
+        ) | (
+            "kotlinx.collections.immutable",
+            "ImmutableMap" | "PersistentMap"
+        )
+    )
 }
 
 /// How a `by <delegate>` expression determines the value its local reads as.
@@ -693,9 +821,8 @@ fn infer_delegated_value_type(
         if let Some(explicit) = explicit_value_type(delegate, bytes) {
             // Written at the call site, so resolved there; unresolved (a type
             // parameter of the enclosing function, say) is unknown.
-            return deps
-                .names_type_in_scope(&explicit, uri)
-                .then(|| lower(&explicit, uri));
+            let explicit = lower(&explicit, uri);
+            return is_class(&identified(&explicit, deps)).then_some(explicit);
         }
     }
     match shape {
@@ -718,12 +845,11 @@ fn infer_delegated_value_type(
 /// or an extension such as Compose's `State<T>.getValue`), its type
 /// arguments substituted.
 ///
-/// The value type is usually one of the delegate type's type arguments, and
-/// this engine tracks only where a type's head was written, not its
-/// arguments (`State<State>`'s argument can come from a view model's
-/// supertype list two files away). So the name must name the same type from
-/// the file it was written in as from the file the delegate is used in,
-/// which is also where it is then looked up; otherwise the value is unknown.
+/// A non-generic delegate substitutes nothing, so the type stays written
+/// where the getter wrote it. A generic one's value is usually a type
+/// argument, and substitution is still text: the argument's own file is lost.
+/// Its name must then name a class in the caller's file, which is where it is
+/// looked up, and not a different one where the getter wrote it.
 fn infer_get_value_type(
     delegate: Node<'_>,
     bytes: &[u8],
@@ -736,10 +862,21 @@ fn infer_get_value_type(
     let (delegate_text, delegate_uri) = with_origin(&delegate_type, uri);
     let value_type = member_get_value_type(&holder, &delegate_text, deps, &delegate_uri)
         .or_else(|| extension_get_value_type(&holder, &delegate_text, deps, uri))?;
+    let substitutes_nothing = delegate_type.arguments().is_empty();
+    if substitutes_nothing {
+        return is_class(&identified(&value_type, deps)).then_some(value_type);
+    }
+    // shortcut: a substituted value is text, so it is lowered in both files
+    // and must agree; upgrade when substitution keeps each part's scope (S3).
     let (value_text, written_in) = with_origin(&value_type, uri);
-    let names_the_same_type = deps.names_type_in_scope(&value_text, uri)
-        && deps.same_type_in_scopes(&value_text, &written_in, uri);
-    names_the_same_type.then(|| value_type.written_at(uri))
+    let in_caller = identified(&lower(&value_text, uri), deps);
+    let from_getter = identified(&lower(&value_text, &written_in), deps);
+    let agrees = from_getter.same_type(&in_caller) != TypeEquality::Different;
+    (is_class(&in_caller) && agrees).then(|| lower(&value_text, uri))
+}
+
+fn is_class(resolved: &ResolvedType) -> bool {
+    matches!(resolved.head(), TypeHead::Class { .. })
 }
 
 /// The `getValue` member of the delegate type, with the `?` its declaration
@@ -752,7 +889,8 @@ fn member_get_value_type(
     delegate_uri: &Url,
 ) -> Option<ResolvedType> {
     let (value_type, written_in) =
-        resolve_method_return_type_on(holder, delegate_type, "getValue", deps, delegate_uri)?;
+        resolve_method_return_type_on(holder, delegate_type, "getValue", None, deps, delegate_uri)
+            .declared()?;
     let nullability =
         deps.find_method_return_nullability_for_type(holder, "getValue", delegate_uri);
     let value_type = lower(&value_type, &written_in);
@@ -823,9 +961,8 @@ pub(super) fn infer_expr_type_as_written(
     bytes: &[u8],
     deps: &impl InferDeps,
     uri: &Url,
-) -> Option<(String, Url)> {
+) -> Option<ResolvedType> {
     infer_initializer_type(expression, bytes, deps, uri, 0)
-        .map(|resolved| with_origin(&resolved, uri))
 }
 
 /// The type of a local's initializer, keeping `?` and type arguments where
@@ -931,22 +1068,31 @@ fn infer_member_access_type(
     let lookup_name = receiver_type.dotted_ident_prefix();
 
     if nav_is_call_callee(node) {
-        // The two-step `find_fun_return_type_reachable` → `find_fun_return_type` replicates
-        // `Resolver::function_return_type`'s reachable→by_name fallback behaviour (see
-        // `src/resolver/api.rs`) through the `InferDeps` seam rather than calling the
-        // `Resolver` trait directly.  Together they are equivalent to the original
-        // `indexer.function_return_type(&member, uri)` call in `navigation_expression_type`.
-        // Neither is `Url`-aware yet, so the anchor doesn't advance past this hop.
-        let type_name = resolve_method_return_type_on(
+        // I4: the member's return is read in the file that declared it, as a
+        // field's is below.
+        let call = node
+            .parent()
+            .map(|call_expr| super::chain::member_call_of(call_expr, bytes, deps, uri));
+        let on_receiver = resolve_method_return_type_on(
             &lookup_name,
             &receiver_type,
             &member,
+            call.as_ref(),
             deps,
             &receiver_uri,
-        )
-        .map(|(substituted, _)| substituted)
-        .or_else(|| deps.find_fun_return_type_reachable(&member, uri))
-        .or_else(|| deps.find_fun_return_type(&member, uri))?;
+        );
+        match on_receiver {
+            MemberReturn::Declared(declared) => return Some(lower_with_origin(declared)),
+            // Undecided overloads are no type, never another class's function.
+            MemberReturn::Ambiguous => return None,
+            MemberReturn::NotDeclared => {}
+        }
+        // shortcut: the by-name fallbacks (`Resolver::function_return_type`'s
+        // reachable then by-name lookup) report no file, so their text is read
+        // in the receiver's; upgrade when they return a `ResolvedType` (S3).
+        let type_name = deps
+            .find_fun_return_type_reachable(&member, uri)
+            .or_else(|| deps.find_fun_return_type(&member, uri))?;
         return Some(lower(&type_name, &receiver_uri));
     }
 
@@ -1003,16 +1149,19 @@ fn nav_is_call_callee(node: Node<'_>) -> bool {
     parent.kind() == KIND_CALL_EXPR && parent.child(0).map(|child| child.id()) == Some(node.id())
 }
 
-/// `!expr` → `Boolean`; other prefix operators (`-`, `+`) are arithmetic and
-/// not inferable without knowing the operand type.
-fn infer_prefix_expr_type(node: Node<'_>, bytes: &[u8]) -> Option<&'static str> {
-    let op = node.child(0)?;
-    let text = op.utf8_text(bytes).ok()?;
-    if text == "!" {
-        Some("Boolean")
-    } else {
-        None
-    }
+/// `!x`, `-x`, `+x`: the operator its operand dispatches to.
+fn infer_prefix_expr_type<D: InferDeps>(
+    node: Node<'_>,
+    bytes: &[u8],
+    deps: &D,
+    uri: &Url,
+    depth: usize,
+) -> Option<ResolvedType> {
+    let operator = Operator::prefix(node.child(0)?.utf8_text(bytes).ok()?)?;
+    let operand_count = node.named_child_count() as u32;
+    let operand = node.named_child(operand_count.checked_sub(1)?)?;
+    let operand_type = infer_expr_type_at_depth(operand, bytes, deps, uri, depth + 1)?;
+    operator_result(operator, &operand_type, None, deps, uri)
 }
 
 /// `x as Type` / `x as? Type`: the cast's own target type IS the expression's
@@ -1061,31 +1210,14 @@ fn infer_if_expr_type<D: InferDeps>(
         .into_iter();
     let then_expr = bodies.next()?.child(0)?;
     let else_expr = bodies.next()?.child(0)?;
-    let then_type = infer_expr_type_at_depth(then_expr, bytes, deps, uri, depth + 1)?;
-    let else_type = infer_expr_type_at_depth(else_expr, bytes, deps, uri, depth + 1)?;
-    (then_type.to_string() == else_type.to_string()).then(|| then_type.written_at(uri))
-}
-
-/// `a..b` or `a..<b`: infer `IntRange` only when both operands are integer
-/// literals. Any other operand type requires the compiler.
-fn infer_range_expr_type<D: InferDeps>(
-    node: Node<'_>,
-    bytes: &[u8],
-    deps: &D,
-    uri: &Url,
-    depth: usize,
-) -> Option<&'static str> {
-    let lhs = node.child(0)?;
-    let rhs_idx = (node.child_count() as u32).checked_sub(1)?;
-    let rhs = node.child(rhs_idx)?;
-    let lhs_ty = infer_expr_type_at_depth(lhs, bytes, deps, uri, depth + 1)?.to_string();
-    let rhs_ty = infer_expr_type_at_depth(rhs, bytes, deps, uri, depth + 1)?.to_string();
-    match (lhs_ty.as_str(), rhs_ty.as_str()) {
-        ("Int", "Int") => Some("IntRange"),
-        ("Long", "Long") | ("Int", "Long") | ("Long", "Int") => Some("LongRange"),
-        ("Char", "Char") => Some("CharRange"),
-        _ => None,
-    }
+    // The branches agree as written, `?` and arguments included (I5); the
+    // answer is reported as an expression.
+    let then_forms = infer_both_forms(then_expr, bytes, deps, uri, depth + 1)?;
+    let else_forms = infer_both_forms(else_expr, bytes, deps, uri, depth + 1)?;
+    let is_nullable = joined(&then_forms.as_written, &else_forms.as_written, deps)?.is_nullable();
+    then_forms
+        .with_nullability(is_nullable)
+        .in_form(TypeTextForm::BareName)
 }
 
 /// `(expr)`: the parenthesized form has the same type as its inner expression.
@@ -1100,63 +1232,215 @@ fn infer_parenthesized_expr_type<D: InferDeps>(
 ) -> Option<ResolvedType> {
     let inner = node.named_child(0)?;
     infer_expr_type_at_depth(inner, bytes, deps, uri, depth + 1)
-        .map(|resolved| resolved.written_at(uri))
 }
 
-/// Numeric rank for Kotlin's arithmetic operand-promotion, highest wins
-/// (`Int + Long` → `Long`, `Int + Double` → `Double`). Types outside this set
-/// (custom classes, `Char`, `Boolean`, …) return `None` — arithmetic operators
-/// on them are either overloads this function can't see without the operand's
-/// declared class (`Char`) or not arithmetic at all.
-fn numeric_rank(ty: &str) -> Option<u8> {
-    match ty {
+/// A Kotlin operator: a call of the `operator fun` its left operand has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operator {
+    Plus,
+    Minus,
+    Times,
+    Div,
+    Rem,
+    RangeTo,
+    RangeUntil,
+    Not,
+    UnaryMinus,
+    UnaryPlus,
+}
+
+impl Operator {
+    fn binary(token: &str) -> Option<Operator> {
+        Some(match token {
+            "+" => Operator::Plus,
+            "-" => Operator::Minus,
+            "*" => Operator::Times,
+            "/" => Operator::Div,
+            "%" => Operator::Rem,
+            ".." => Operator::RangeTo,
+            "..<" => Operator::RangeUntil,
+            _ => return None,
+        })
+    }
+
+    fn prefix(token: &str) -> Option<Operator> {
+        Some(match token {
+            "!" => Operator::Not,
+            "-" => Operator::UnaryMinus,
+            "+" => Operator::UnaryPlus,
+            _ => return None,
+        })
+    }
+
+    /// The value parameters its `operator fun` takes.
+    fn parameter_count(self) -> usize {
+        match self {
+            Operator::Not | Operator::UnaryMinus | Operator::UnaryPlus => 0,
+            Operator::Plus
+            | Operator::Minus
+            | Operator::Times
+            | Operator::Div
+            | Operator::Rem
+            | Operator::RangeTo
+            | Operator::RangeUntil => 1,
+        }
+    }
+
+    fn function_name(self) -> &'static str {
+        match self {
+            Operator::Plus => "plus",
+            Operator::Minus => "minus",
+            Operator::Times => "times",
+            Operator::Div => "div",
+            Operator::Rem => "rem",
+            Operator::RangeTo => "rangeTo",
+            Operator::RangeUntil => "rangeUntil",
+            Operator::Not => "not",
+            Operator::UnaryMinus => "unaryMinus",
+            Operator::UnaryPlus => "unaryPlus",
+        }
+    }
+}
+
+/// `a op b` for `+ - * / %` and `..`/`..<`, all shaped
+/// `(left) (operator token) (right)`.
+fn infer_binary_operator_type<D: InferDeps>(
+    node: Node<'_>,
+    bytes: &[u8],
+    deps: &D,
+    uri: &Url,
+    depth: usize,
+) -> Option<ResolvedType> {
+    let operator = Operator::binary(node.child(1)?.utf8_text(bytes).ok()?)?;
+    let right_index = (node.child_count() as u32).checked_sub(1)?;
+    let left = infer_expr_type_at_depth(node.child(0)?, bytes, deps, uri, depth + 1)?;
+    let right = infer_expr_type_at_depth(node.child(right_index)?, bytes, deps, uri, depth + 1);
+    operator_result(operator, &left, right.as_ref(), deps, uri)
+}
+
+/// What `operator` gives on `left` (and `right`, for a binary one). Kotlin
+/// dispatches on the left operand's class: a Kotlin built-in follows the
+/// built-in table, any other class its declared operator member or extension.
+fn operator_result<D: InferDeps>(
+    operator: Operator,
+    left: &ResolvedType,
+    right: Option<&ResolvedType>,
+    deps: &D,
+    uri: &Url,
+) -> Option<ResolvedType> {
+    // shortcut: a nullable left operand is unknown even where a
+    // nullable-receiver extension (`String?.plus`) exists; upgrade when
+    // extensions are looked up by receiver identity.
+    if left.is_nullable() {
+        return None;
+    }
+    let left_class = class_of(left, deps)?;
+    let Some(left_name) = left_class.kotlin_name() else {
+        return declared_operator_result(operator, left, right, deps, uri);
+    };
+    let right_name = right
+        .filter(|right| !right.is_nullable())
+        .and_then(|right| class_of(right, deps))
+        .and_then(|right_class| right_class.kotlin_name().map(str::to_owned));
+    // shortcut: an extension operator on a built-in (`Int.plus(Money)`) is not
+    // looked up: the receiver lookup is by name and would find a user class
+    // spelled `Int`; upgrade with an identity-keyed extension lookup.
+    let result = builtin_operator_result(operator, left_name, right_name.as_deref())?;
+    // I1: the built-in table fixes the result's class.
+    Some(ResolvedType::intrinsic(result, uri))
+}
+
+/// The class `resolved`'s head names, looked up where it was written.
+fn class_of(resolved: &ResolvedType, deps: &impl InferDeps) -> Option<ClassIdentity> {
+    match identified(resolved, deps).head() {
+        TypeHead::Class { identity, .. } => Some((**identity).clone()),
+        _ => None,
+    }
+}
+
+/// The return type of the `operator fun` the left operand's class declares,
+/// or an extension declares for it, read where that function was written.
+fn declared_operator_result<D: InferDeps>(
+    operator: Operator,
+    left: &ResolvedType,
+    right: Option<&ResolvedType>,
+    deps: &D,
+    uri: &Url,
+) -> Option<ResolvedType> {
+    let (receiver_type, receiver_uri) = with_origin(left, uri);
+    let lookup_name = receiver_type.dotted_ident_prefix();
+    let call = MemberCall {
+        shape: CallShape {
+            arg_count: operator.parameter_count(),
+            trailing_lambda: false,
+        },
+        arguments: right
+            .map(|right| CallArgument {
+                label: None,
+                value_type: Some(identified(right, deps)),
+            })
+            .into_iter()
+            .collect(),
+    };
+    resolve_method_return_type_on(
+        &lookup_name,
+        &receiver_type,
+        operator.function_name(),
+        Some(&call),
+        deps,
+        &receiver_uri,
+    )
+    .declared()
+    .map(lower_with_origin)
+}
+
+/// The `kotlin` built-in `operator` gives on the built-ins `left` and `right`
+/// (`None` for a prefix operator or an operand of another class).
+fn builtin_operator_result(
+    operator: Operator,
+    left: &str,
+    right: Option<&str>,
+) -> Option<&'static str> {
+    match (operator, left, right) {
+        // `String.plus(Any?)`: the right operand can be anything.
+        (Operator::Plus, "String", _) => Some("String"),
+        (Operator::Not, "Boolean", None) => Some("Boolean"),
+        (Operator::UnaryMinus | Operator::UnaryPlus, number, None) => promoted(number, number),
+        (Operator::Minus, "Char", Some("Char")) => Some("Int"),
+        (Operator::Plus | Operator::Minus, "Char", Some("Int")) => Some("Char"),
+        (Operator::RangeTo | Operator::RangeUntil, _, Some(right)) => range_of(left, right),
+        (
+            Operator::Plus | Operator::Minus | Operator::Times | Operator::Div | Operator::Rem,
+            _,
+            Some(right),
+        ) => promoted(left, right),
+        _ => None,
+    }
+}
+
+/// Kotlin's numeric promotion: the wider operand wins, and `Byte`/`Short`
+/// arithmetic is `Int` (they declare no same-width overloads).
+fn promoted(left: &str, right: &str) -> Option<&'static str> {
+    const BY_RANK: [&str; 5] = ["Int", "Int", "Long", "Float", "Double"];
+    let rank = |name: &str| match name {
         "Byte" | "Short" => Some(0),
         "Int" => Some(1),
         "Long" => Some(2),
         "Float" => Some(3),
         "Double" => Some(4),
         _ => None,
-    }
+    };
+    let wider = rank(left)?.max(rank(right)?);
+    Some(BY_RANK[wider])
 }
 
-/// `a op b` for `+ - * / %` (`additive_expression` / `multiplicative_expression`,
-/// both shaped `(lhs) (operator token) (rhs)`).
-///
-/// Two cases, matching real Kotlin usage found via production-code testing
-/// (see `additive_identifier_operands_promote_to_long` / `multiplicative_int_literals_infers_int`):
-/// - Both operands numeric → the higher-ranked type wins (`numeric_rank`).
-/// - `+` with a `String` left operand → `String` (`String.plus(Any?): String`;
-///   Kotlin has no analogous `Any.plus(String)`, so only the left side counts).
-///
-/// Anything else (unresolvable operand, non-numeric non-`String` operand,
-/// `String` only on the right) returns `None` rather than guessing.
-fn infer_arithmetic_expr_type<D: InferDeps>(
-    node: Node<'_>,
-    bytes: &[u8],
-    deps: &D,
-    uri: &Url,
-    depth: usize,
-) -> Option<String> {
-    let lhs = node.child(0)?;
-    let op = node.child(1)?.utf8_text(bytes).ok()?;
-    let rhs = node.child(2)?;
-    let lhs_ty = infer_expr_type_at_depth(lhs, bytes, deps, uri, depth + 1)?.to_string();
-    if op == "+" && lhs_ty == "String" {
-        return Some("String".to_owned());
+fn range_of(left: &str, right: &str) -> Option<&'static str> {
+    match (left, right) {
+        ("Int", "Int") => Some("IntRange"),
+        ("Long", "Long") | ("Int", "Long") | ("Long", "Int") => Some("LongRange"),
+        ("Char", "Char") => Some("CharRange"),
+        _ => None,
     }
-    let rhs_ty = infer_expr_type_at_depth(rhs, bytes, deps, uri, depth + 1)?.to_string();
-    let lhs_rank = numeric_rank(&lhs_ty)?;
-    let rhs_rank = numeric_rank(&rhs_ty)?;
-    // Kotlin has no same-rank arithmetic overload for `Byte`/`Short`: unlike
-    // `Int`/`Long`/`Float`/`Double`, which each define e.g. `Int.plus(Int): Int`,
-    // `Byte`/`Short` only define `plus`/`minus`/etc. overloads that return `Int`
-    // (`Byte.plus(Byte): Int`, `Byte.plus(Short): Int`, …) — so when neither
-    // operand outranks `Byte`/`Short`, the result promotes to `Int` rather than
-    // staying at the narrower operand type.
-    if lhs_rank == 0 && rhs_rank == 0 {
-        return Some("Int".to_owned());
-    }
-    Some(if lhs_rank >= rhs_rank { lhs_ty } else { rhs_ty })
 }
 
 #[cfg(test)]

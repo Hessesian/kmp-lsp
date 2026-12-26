@@ -20,60 +20,19 @@ pub(super) fn has_explicit_import(indexer: &Indexer, name: &str, from_uri: &Url)
         .unwrap_or(false)
 }
 
-/// Kotlin's own default-import package set: every one of these is available
-/// on every Kotlin/JVM file with no explicit `import` ever needed, by
-/// definition of the language (Kotlin reference, "Default imports"). A
-/// hardcoded LANGUAGE fact, not project data that could be stale or
-/// incomplete — safe to trust unconditionally, the same spirit as
-/// [`DENYLISTED_PACKAGE_PREFIXES`], just a preference instead of an
-/// exclusion.
-pub(super) const KOTLIN_DEFAULT_IMPORT_PACKAGES: &[&str] = &[
-    "kotlin",
-    "kotlin.annotation",
-    "kotlin.collections",
-    "kotlin.comparisons",
-    "kotlin.io",
-    "kotlin.ranges",
-    "kotlin.sequences",
-    "kotlin.text",
-    "kotlin.jvm",
-    "java.lang",
-];
-
-/// Kotlin's implicit default-import packages (JVM target): names declared directly
-/// in these are in scope in every file without an `import`. Narrower than
+/// Kotlin's implicit default-import packages: names declared directly in these
+/// are in scope in every file without an `import`. Narrower than
 /// [`is_stdlib`] — `android`/`androidx`/most `java.*` are *not* auto-imported.
 pub(super) fn is_default_import_package(pkg: &str) -> bool {
-    KOTLIN_DEFAULT_IMPORT_PACKAGES.contains(&pkg)
+    crate::kotlin_type::is_default_import_package(pkg)
 }
 
-/// Core `kotlin.*` types from the language's default imports (`kotlin`,
-/// `kotlin.collections`, …). The companion of [`is_default_import_package`] at the
-/// type level: both encode the spec-defined default-import set so a bare `Number` /
-/// `List` / `Result` isn't treated as a missing import when the (rarely-indexed)
-/// kotlin-stdlib jar provides no concrete symbol to confirm it.
+/// Core types from the language's default imports (`kotlin`,
+/// `kotlin.collections`, …), so a bare `Number` / `List` / `Result` isn't
+/// treated as a missing import when the (rarely-indexed) kotlin-stdlib jar
+/// provides no concrete symbol to confirm it.
 fn is_default_import_type(name: &str) -> bool {
-    matches!(
-        name,
-        // kotlin.* primitives & core types
-        "Number" | "Byte" | "Short" | "Int" | "Long" | "Float" | "Double" | "Char"
-        | "Boolean" | "String" | "CharSequence" | "Any" | "Unit" | "Nothing"
-        | "Comparable" | "Enum" | "Annotation" | "Function" | "Lazy" | "Result"
-        | "Pair" | "Triple" | "Throwable" | "Exception" | "Error" | "RuntimeException"
-        // kotlin.collections.* (default-imported)
-        | "Array" | "Iterable" | "Iterator" | "Collection" | "List" | "Set" | "Map"
-        | "MutableIterable" | "MutableCollection" | "MutableList" | "MutableSet"
-        | "MutableMap" | "ArrayList" | "HashMap" | "HashSet" | "LinkedHashMap"
-        | "LinkedHashSet"
-        // kotlin.* specialized primitive array types (default-imported, same as
-        // `Array` above) -- real, measured false-positive source: `ByteArray`
-        // alone was 45% of the missing-import POC's total flags on the Moneta
-        // corpus before this fix.
-        | "ByteArray" | "CharArray" | "ShortArray" | "IntArray" | "LongArray"
-        | "FloatArray" | "DoubleArray" | "BooleanArray"
-        // kotlin.sequences.*
-        | "Sequence"
-    )
+    crate::kotlin_type::builtin_package(name).is_some()
 }
 
 /// Whether `name` is available without an import because a symbol of that name is

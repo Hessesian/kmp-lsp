@@ -7,8 +7,8 @@ use tower_lsp::lsp_types::{SymbolKind, Url};
 
 use super::{infer_variable_type_from_cst, infer_variable_type_raw};
 use crate::indexer::infer::deps::{
-    CallShape, CallableInfo, ExtensionCallable, InferDeps, MemberTypeParameters, OuterScopedParams,
-    ReceiverCall,
+    CallShape, CallableInfo, ExtensionCallable, InferDeps, MemberCall, MemberReturn,
+    MemberTypeParameters, OuterScopedParams, ReceiverCall,
 };
 use crate::indexer::infer::sig::{collect_signature, find_fun_params_text_fast};
 use crate::indexer::{Indexer, MAX_BY_NAME_DEFS};
@@ -62,7 +62,9 @@ impl InferDeps for Indexer {
             class_name,
             method_name,
             Some(uri),
+            None,
         )
+        .declared()
         .map_or(crate::detail_text::ReturnNullability::Unknown, |declared| {
             declared.nullability
         })
@@ -147,10 +149,11 @@ impl InferDeps for Indexer {
         &self,
         class_name: &str,
         method_name: &str,
+        call: Option<&MemberCall>,
         uri: &Url,
-    ) -> Option<(String, Url)> {
+    ) -> MemberReturn<(String, Url)> {
         if let Some(type_name) = synthetic_enum_method(self, class_name, method_name) {
-            return Some((type_name, uri.clone()));
+            return MemberReturn::Declared((type_name, uri.clone()));
         }
         // Member fns, extension fns, and supertype inheritance in one pass —
         // the catalogue composite. The calling file's uri is load-bearing for
@@ -158,14 +161,17 @@ impl InferDeps for Indexer {
         // materialization of jar extension sets (a `None` here left
         // `Modifier.fillMaxSize()`-style receivers unresolvable until some
         // other feature happened to promote the same symbols).
-        let declared = crate::resolver::Resolver::method_return_type_declared(
+        crate::resolver::Resolver::method_return_type_declared(
             self,
             class_name,
             method_name,
             Some(uri),
-        )?;
-        let declared_in = declared.declared_in.unwrap_or_else(|| uri.clone());
-        Some((declared.type_name, declared_in))
+            call,
+        )
+        .map(|declared| {
+            let declared_in = declared.declared_in.unwrap_or_else(|| uri.clone());
+            (declared.type_name, declared_in)
+        })
     }
     fn find_method_return_type_for_type(
         &self,
@@ -173,7 +179,8 @@ impl InferDeps for Indexer {
         method_name: &str,
         uri: &Url,
     ) -> Option<String> {
-        self.find_method_return_type_with_origin_for_type(class_name, method_name, uri)
+        self.find_method_return_type_with_origin_for_type(class_name, method_name, None, uri)
+            .declared()
             .map(|(type_name, _)| type_name)
     }
     fn find_method_params_text(
@@ -322,59 +329,12 @@ impl InferDeps for Indexer {
                 .unwrap_or(false)
         })
     }
-    fn names_type_in_scope(&self, type_text: &str, uri: &Url) -> bool {
-        let Some(type_path) = crate::StrExt::bare_type_name(type_text) else {
-            return false;
-        };
-        let is_builtin = crate::text_utils::KOTLIN_BUILTIN_TYPES.contains(&type_path.as_str());
-        if is_builtin {
-            return true;
-        }
-        let path_resolves = || {
-            !crate::resolver::resolve_type_path_declarations(
-                self,
-                &type_path,
-                uri,
-                crate::resolver::ResolveIo::IndexOnly,
-            )
-            .is_empty()
-        };
-        // `resolve_type_path_declarations` falls back past `uri`'s scope for
-        // a bare root; a package-qualified path names its type outright.
-        let root = type_path.split('.').next().unwrap_or(&type_path);
-        let is_package_qualified = crate::StrExt::starts_with_lowercase(root);
-        if is_package_qualified {
-            return path_resolves();
-        }
-        let root_in_scope =
-            !crate::resolver::resolve_symbol_scoped_only(self, root, uri).is_empty();
-        root_in_scope && path_resolves()
-    }
-    fn same_type_in_scopes(&self, type_text: &str, first_uri: &Url, second_uri: &Url) -> bool {
-        let declarations_of = |type_path: &str, uri: &Url| {
-            crate::resolver::resolve_type_path_declarations(
-                self,
-                type_path,
-                uri,
-                crate::resolver::ResolveIo::IndexOnly,
-            )
-        };
-        let shadows_in_scope = |type_path: &str, uri: &Url| {
-            let root = type_path.split('.').next().unwrap_or(type_path);
-            let is_package_qualified = crate::StrExt::starts_with_lowercase(root);
-            !is_package_qualified
-                && !crate::resolver::resolve_symbol_scoped_only(self, root, uri).is_empty()
-        };
-        type_paths_in(type_text).into_iter().all(|type_path| {
-            let is_builtin = crate::text_utils::KOTLIN_BUILTIN_TYPES.contains(&type_path.as_str());
-            let builtin_is_shadowed =
-                shadows_in_scope(&type_path, first_uri) || shadows_in_scope(&type_path, second_uri);
-            if is_builtin && !builtin_is_shadowed {
-                return true;
-            }
-            let first = declarations_of(&type_path, first_uri);
-            !first.is_empty() && first == declarations_of(&type_path, second_uri)
-        })
+    fn class_identity(
+        &self,
+        written: &str,
+        scope: &Url,
+    ) -> Option<crate::kotlin_type::ClassIdentity> {
+        crate::resolver::class_identity::class_identity(self, written, scope)
     }
     fn find_member_type_params(
         &self,
@@ -416,16 +376,6 @@ impl InferDeps for Indexer {
             declared_in: declaration.uri.clone(),
         })
     }
-}
-
-/// The dotted type names a type text mentions, outermost first:
-/// `Map<a.Key, List<Value>?>` -> `Map`, `a.Key`, `List`, `Value`.
-fn type_paths_in(type_text: &str) -> Vec<String> {
-    type_text
-        .split(|char: char| !(char.is_alphanumeric() || char == '_' || char == '.'))
-        .filter(|segment| !segment.is_empty())
-        .map(str::to_owned)
-        .collect()
 }
 
 /// The return type an extension declaration states, from its detail or, when

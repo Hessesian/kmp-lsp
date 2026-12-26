@@ -25,6 +25,7 @@
 
 use tower_lsp::lsp_types::{Location, Url};
 
+use crate::indexer::infer::deps::{MemberCall, MemberReturn};
 use crate::indexer::Indexer;
 
 use super::infer::{
@@ -158,14 +159,16 @@ pub(crate) trait Resolver {
     /// `None` performs an unfiltered global lookup for callers without URI
     /// context.
     ///
-    /// Returns `None` when no matching method (own, extension, or inherited) with
-    /// a resolvable return type — declared or inferred — is found.
+    /// `NotDeclared` when no matching method (own, extension, or inherited)
+    /// with a resolvable return type — declared or inferred — is found;
+    /// `Ambiguous` when the overloads found disagree on their return.
     fn method_return_type_declared(
         &self,
         type_name: &str,
         method_name: &str,
         from_uri: Option<&Url>,
-    ) -> Option<DeclaredReturn>;
+        call: Option<&MemberCall>,
+    ) -> MemberReturn<DeclaredReturn>;
 
     /// [`Self::method_return_type_declared`] without the file the type was
     /// written in.
@@ -176,7 +179,8 @@ pub(crate) trait Resolver {
         method_name: &str,
         from_uri: Option<&Url>,
     ) -> Option<ReturnType> {
-        self.method_return_type_declared(type_name, method_name, from_uri)
+        self.method_return_type_declared(type_name, method_name, from_uri, None)
+            .declared()
             .map(|declared| ReturnType(declared.type_name))
     }
 
@@ -248,10 +252,18 @@ impl Resolver for Indexer {
         type_name: &str,
         method_name: &str,
         from_uri: Option<&Url>,
-    ) -> Option<DeclaredReturn> {
-        find_method_return_type_declared(self, type_name, method_name, from_uri).or_else(|| {
-            find_method_return_type_via_supertypes_declared(self, type_name, method_name, from_uri)
-        })
+        call: Option<&MemberCall>,
+    ) -> MemberReturn<DeclaredReturn> {
+        find_method_return_type_declared(self, type_name, method_name, from_uri, call)
+            .or_if_not_declared(|| {
+                find_method_return_type_via_supertypes_declared(
+                    self,
+                    type_name,
+                    method_name,
+                    from_uri,
+                    call,
+                )
+            })
     }
 
     fn receiver_type_agreement(

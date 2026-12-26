@@ -78,19 +78,8 @@ pub(crate) fn is_import_reachable(
         }
     }
 
-    // Kotlin/JVM default imports — always reachable without explicit import.
-    matches!(
-        def_pkg,
-        "kotlin"
-            | "kotlin.annotation"
-            | "kotlin.collections"
-            | "kotlin.comparisons"
-            | "kotlin.io"
-            | "kotlin.ranges"
-            | "kotlin.sequences"
-            | "kotlin.text"
-            | "java.lang"
-    )
+    // Kotlin default imports — always reachable without explicit import.
+    crate::kotlin_type::is_default_import_package(def_pkg)
 }
 
 /// Collect a human-readable function/class signature starting at `start_line`.

@@ -17,6 +17,7 @@
 //! `find_fun_signature_full`, which may perform on-demand rg indexing.
 //! Callers should not assume this is a pure in-memory lookup.
 
+use crate::kotlin_type::ClassIdentity;
 use tower_lsp::lsp_types::Url;
 
 use crate::types::SymbolEntry;
@@ -70,6 +71,67 @@ pub(crate) struct ReceiverCall<'receiver> {
 /// `Flow<T>.collect(action: suspend (T) -> Unit)` (extension): both take
 /// exactly one argument, so an arity-only match can't tell them apart, but
 /// only one of them accepts a trailing lambda.
+/// What a member lookup on a class found. Overloads the lookup cannot choose
+/// between are no type (I5), and never a reason to look the name up on some
+/// other class.
+#[derive(Debug, Clone)]
+pub(crate) enum MemberReturn<T> {
+    /// One declaration, or overloads that agree on their return.
+    Declared(T),
+    /// Overloads with different returns that the call does not choose between.
+    Ambiguous,
+    /// The class declares no member of that name.
+    NotDeclared,
+}
+
+impl<T> MemberReturn<T> {
+    pub(crate) fn declared(self) -> Option<T> {
+        match self {
+            MemberReturn::Declared(declared) => Some(declared),
+            MemberReturn::Ambiguous | MemberReturn::NotDeclared => None,
+        }
+    }
+
+    pub(crate) fn map<U>(self, transform: impl FnOnce(T) -> U) -> MemberReturn<U> {
+        match self {
+            MemberReturn::Declared(declared) => MemberReturn::Declared(transform(declared)),
+            MemberReturn::Ambiguous => MemberReturn::Ambiguous,
+            MemberReturn::NotDeclared => MemberReturn::NotDeclared,
+        }
+    }
+
+    /// `Option`'s `or_else`: `fallback` answers only where nothing is declared.
+    pub(crate) fn or_if_not_declared(
+        self,
+        fallback: impl FnOnce() -> MemberReturn<T>,
+    ) -> MemberReturn<T> {
+        match self {
+            MemberReturn::NotDeclared => fallback(),
+            found => found,
+        }
+    }
+
+    /// A lookup that answers `Option`: `None` is nothing declared.
+    pub(crate) fn from_lookup(found: Option<T>) -> MemberReturn<T> {
+        found.map_or(MemberReturn::NotDeclared, MemberReturn::Declared)
+    }
+}
+
+/// One value argument of a call: its label, and its identified type when
+/// one is known.
+#[derive(Debug, Clone)]
+pub(crate) struct CallArgument {
+    pub(crate) label: Option<String>,
+    pub(crate) value_type: Option<crate::kotlin_type::ResolvedType>,
+}
+
+/// The arguments a member call passes, which choose among overloads.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MemberCall {
+    pub(crate) shape: CallShape,
+    pub(crate) arguments: Vec<CallArgument>,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct CallShape {
     pub(crate) arg_count: usize,
@@ -309,14 +371,19 @@ pub(crate) trait InferDeps {
     /// return type was written in — the scope its type NAME must be resolved
     /// against (see `ResolvedType::declaring_uri_or`). `uri` (the caller) when the
     /// lookup does not report a file (a JAR or extension-registry answer).
+    ///
+    /// `call`, when given, narrows overloads to those it could call.
     fn find_method_return_type_with_origin_for_type(
         &self,
         class_name: &str,
         method_name: &str,
+        _call: Option<&MemberCall>,
         uri: &Url,
-    ) -> Option<(String, Url)> {
-        self.find_method_return_type_for_type(class_name, method_name, uri)
-            .map(|type_name| (type_name, uri.clone()))
+    ) -> MemberReturn<(String, Url)> {
+        MemberReturn::from_lookup(
+            self.find_method_return_type_for_type(class_name, method_name, uri)
+                .map(|type_name| (type_name, uri.clone())),
+        )
     }
 
     /// Return the raw parameter text for a method declared inside `class_name`,
@@ -406,26 +473,12 @@ pub(crate) trait InferDeps {
         false
     }
 
-    /// Whether the type `type_text` names resolves to a real type from
-    /// `uri`'s own declarations, package and imports, or is a Kotlin
-    /// built-in. A type parameter, or a name declared only somewhere `uri`
-    /// cannot see, does not — unlike [`Self::has_type_definition`], which
-    /// matches any same-named type anywhere.
+    /// The class `written` names from `scope`'s declarations, package and
+    /// imports, or the Kotlin built-in of that name.
     ///
-    /// The default implementation returns `false`; overridden by `Indexer`.
-    fn names_type_in_scope(&self, _type_text: &str, _uri: &Url) -> bool {
-        false
-    }
-
-    /// Whether `type_text`, written in `first_uri` and in `second_uri`, names
-    /// the same type — every class it mentions (type arguments included)
-    /// resolves to the same declaration from both files, or is a Kotlin
-    /// built-in. A type parameter, or a name neither file resolves, is not
-    /// the same type.
-    ///
-    /// The default implementation returns `false`; overridden by `Indexer`.
-    fn same_type_in_scopes(&self, _type_text: &str, _first_uri: &Url, _second_uri: &Url) -> bool {
-        false
+    /// The default implementation returns `None`; overridden by `Indexer`.
+    fn class_identity(&self, _written: &str, _scope: &Url) -> Option<ClassIdentity> {
+        None
     }
 
     /// The type parameters of the member — declared on the receiver's class
@@ -618,6 +671,12 @@ impl TestDeps {
 
 #[cfg(test)]
 impl InferDeps for TestDeps {
+    /// No class is declared here, so a name is the Kotlin built-in of that name.
+    fn class_identity(&self, written: &str, _scope: &Url) -> Option<ClassIdentity> {
+        crate::kotlin_type::builtin_package(written)
+            .map(|package| ClassIdentity::new(package, written))
+    }
+
     fn find_fun_params_text(&self, fn_name: &str, uri: &Url) -> Option<String> {
         self.fun_sigs
             .get(&(uri.to_string(), fn_name.to_string()))
