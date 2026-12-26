@@ -339,7 +339,7 @@ fn one_spelling_in_a_jar_is_not_one_class() {
 }
 
 #[test]
-fn bound_argument_walks_heads_and_arguments_in_parallel() {
+fn bound_argument_walks_both_types_in_parallel() {
     let bound = |declared: &str, written: &str| {
         identified("app", written)
             .bound_argument(&identified("lib", declared), "T")

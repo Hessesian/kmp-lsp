@@ -428,7 +428,7 @@ fn the_builtin_table_names_each_type_once_in_a_default_package() {
 
 /// I6: a typealias and the JVM class it names are one class, indexed or not.
 #[test]
-fn a_typealias_and_its_jvm_class_are_one_class() {
+fn a_typealias_is_the_jvm_class_it_names() {
     let unindexed = Indexer::new();
     let plain = file_url("/none/Use.kt");
     for written in ["Exception", "kotlin.Exception", "java.lang.Exception"] {

@@ -121,7 +121,7 @@ fn prefix_not() {
 
 /// I2: `!` on an operand of unknown class has no type.
 #[test]
-fn prefix_not_on_an_unknown_operand_is_unknown() {
+fn prefix_not_on_an_unknown_class_is_unknown() {
     assert_eq!(infer("!flag"), None);
 }
 
