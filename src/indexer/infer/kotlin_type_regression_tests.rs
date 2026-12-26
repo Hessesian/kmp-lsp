@@ -919,7 +919,8 @@ fn inherited_method_return_keeps_its_declaring_package() {
         fixture.class_of_first(crate::queries::KIND_NAV_EXPR),
         class("lib", "Item")
     );
-    assert_eq!(fixture.local_class("item", 1), class("lib", "Item"));
+    // Occurrence 1 is the method `item`.
+    assert_eq!(fixture.local_class("item", 2), class("lib", "Item"));
 }
 
 /// I5: the same spelling in another package is another class.
@@ -929,7 +930,7 @@ fn inherited_method_return_beside_a_same_named_class_is_unknown() {
         INHERITED_ITEM,
         "package app\nimport b.Sub\nfun use(sub: Sub, fallback: b.Item) { val item = sub.item() ?: fallback; item }\n",
     );
-    assert_eq!(fixture.local_type("item", 1), None);
+    assert_eq!(fixture.local_type("item", 2), None);
 }
 
 /// Two type parameters spelled `T` are two types.

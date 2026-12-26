@@ -970,22 +970,24 @@ fn infer_member_access_type(
     let lookup_name = receiver_type.dotted_ident_prefix();
 
     if nav_is_call_callee(node) {
-        // The two-step `find_fun_return_type_reachable` → `find_fun_return_type` replicates
-        // `Resolver::function_return_type`'s reachable→by_name fallback behaviour (see
-        // `src/resolver/api.rs`) through the `InferDeps` seam rather than calling the
-        // `Resolver` trait directly.  Together they are equivalent to the original
-        // `indexer.function_return_type(&member, uri)` call in `navigation_expression_type`.
-        // Neither is `Url`-aware yet, so the anchor doesn't advance past this hop.
-        let type_name = resolve_method_return_type_on(
+        // I4: the member's return is read in the file that declared it, as a
+        // field's is below.
+        let on_receiver = resolve_method_return_type_on(
             &lookup_name,
             &receiver_type,
             &member,
             deps,
             &receiver_uri,
-        )
-        .map(|(substituted, _)| substituted)
-        .or_else(|| deps.find_fun_return_type_reachable(&member, uri))
-        .or_else(|| deps.find_fun_return_type(&member, uri))?;
+        );
+        if let Some(declared) = on_receiver {
+            return Some(lower_with_origin(declared));
+        }
+        // shortcut: the by-name fallbacks (`Resolver::function_return_type`'s
+        // reachable then by-name lookup) report no file, so their text is read
+        // in the receiver's; upgrade when they return a `ResolvedType` (S3).
+        let type_name = deps
+            .find_fun_return_type_reachable(&member, uri)
+            .or_else(|| deps.find_fun_return_type(&member, uri))?;
         return Some(lower(&type_name, &receiver_uri));
     }
 
