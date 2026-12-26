@@ -389,15 +389,70 @@ fn one_name_in_two_jars_is_one_class() {
     );
 }
 
-/// Copilot #338·5829
+/// Copilot #338·5829, I6: one table, one package per name, each a package
+/// every file star-imports.
 #[test]
-fn every_builtin_name_has_a_package() {
-    for name in crate::text_utils::KOTLIN_BUILTIN_TYPES {
+fn the_builtin_table_names_each_type_once_in_a_default_package() {
+    let builtins = crate::kotlin_type::KOTLIN_BUILTINS;
+    for (index, builtin) in builtins.iter().enumerate() {
+        let repeated = builtins[index + 1..]
+            .iter()
+            .any(|other| other.name == builtin.name);
+        assert!(!repeated, "{} is listed twice", builtin.name);
         assert!(
-            crate::kotlin_type::builtin_package(name).is_some(),
-            "{name}"
+            crate::kotlin_type::is_default_import_package(builtin.package),
+            "{} is in {}, not a default import",
+            builtin.name,
+            builtin.package
         );
     }
+    for range in [
+        "IntRange",
+        "LongRange",
+        "CharRange",
+        "IntProgression",
+        "ClosedRange",
+    ] {
+        assert_eq!(
+            crate::kotlin_type::builtin_package(range),
+            Some("kotlin.ranges")
+        );
+    }
+    let jvm_only: Vec<&str> = builtins
+        .iter()
+        .filter(|builtin| builtin.platform == crate::kotlin_type::Platform::Jvm)
+        .map(|builtin| builtin.name)
+        .collect();
+    assert_eq!(jvm_only, ["Class", "Object", "Runnable", "Thread"]);
+}
+
+/// I6: a typealias and the JVM class it names are one class, indexed or not.
+#[test]
+fn a_typealias_and_its_jvm_class_are_one_class() {
+    let unindexed = Indexer::new();
+    let plain = file_url("/none/Use.kt");
+    for written in ["Exception", "kotlin.Exception", "java.lang.Exception"] {
+        assert_eq!(
+            unindexed.class_identity(written, &plain),
+            class("kotlin", "Exception"),
+            "{written}"
+        );
+    }
+    let indexer = indexed(&[
+        (
+            "/jdk/java/lang/Exception.kt",
+            "package java.lang\nclass Exception\n",
+        ),
+        ("/app/Use.kt", "package app\n"),
+    ]);
+    assert_eq!(
+        identity(&indexer, "java.lang.Exception", "/app/Use.kt"),
+        class("kotlin", "Exception")
+    );
+    assert_eq!(
+        identity(&indexer, "java.util.ArrayList", "/app/Use.kt"),
+        class("kotlin.collections", "ArrayList")
+    );
 }
 
 /// `a.Item` and `b.Item`, each with a function returning it.

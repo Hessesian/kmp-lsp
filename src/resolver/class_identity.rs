@@ -3,7 +3,7 @@
 use tower_lsp::lsp_types::{Location, SymbolKind, Url};
 
 use crate::indexer::Indexer;
-use crate::kotlin_type::{builtin_package, ClassIdentity};
+use crate::kotlin_type::{builtin, ClassIdentity};
 use crate::resolver::find::find_name_scoped_to_container;
 use crate::resolver::package::location_package;
 use crate::resolver::{
@@ -40,7 +40,7 @@ pub(crate) fn class_identity(
         return builtin_identity(written);
     }
     match visible_class(indexer, written, scope) {
-        Visible::OneClass(identity) => Some(identity),
+        Visible::OneClass(identity) => Some(through_typealias(identity)),
         Visible::Unclear => None,
         Visible::Nothing => builtin_identity(written),
     }
@@ -148,7 +148,20 @@ fn nested_path(indexer: &Indexer, location: &Location) -> Option<String> {
 
 fn builtin_identity(written: &str) -> Option<ClassIdentity> {
     let (package, name) = split_package_prefix(written);
-    let builtin = builtin_package(name)?;
-    let names_it = package.is_none_or(|package| package == builtin);
-    names_it.then(|| ClassIdentity::new(builtin, name))
+    let builtin = builtin(name)?;
+    let names_it = package
+        .is_none_or(|package| package == builtin.package || Some(package) == builtin.jvm_package);
+    names_it.then(|| ClassIdentity::new(builtin.package, name))
+}
+
+/// The class a Kotlin typealias names (`java.lang.Exception`) is the
+/// built-in (`kotlin.Exception`): one class however it is written.
+fn through_typealias(identity: ClassIdentity) -> ClassIdentity {
+    let (package, path) = identity.parts();
+    match builtin(path) {
+        Some(builtin) if builtin.jvm_package == Some(package) => {
+            ClassIdentity::new(builtin.package, path)
+        }
+        _ => identity,
+    }
 }

@@ -644,50 +644,184 @@ impl ResolvedType {
     }
 }
 
+/// The platforms a Kotlin built-in exists on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Platform {
+    Common,
+    Jvm,
+}
+
+/// A type every Kotlin file sees without an import (I6).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Builtin {
+    pub(crate) name: &'static str,
+    pub(crate) package: &'static str,
+    /// The JVM package of the class a typealias names (`kotlin.Exception` is
+    /// `java.lang.Exception`): the same class when written that way.
+    pub(crate) jvm_package: Option<&'static str>,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "files carry no source set to gate on yet")
+    )]
+    pub(crate) platform: Platform,
+}
+
+const fn common(name: &'static str, package: &'static str) -> Builtin {
+    Builtin {
+        name,
+        package,
+        jvm_package: None,
+        platform: Platform::Common,
+    }
+}
+
+const fn alias(name: &'static str, package: &'static str, jvm_package: &'static str) -> Builtin {
+    Builtin {
+        jvm_package: Some(jvm_package),
+        ..common(name, package)
+    }
+}
+
+const fn jvm_only(name: &'static str, package: &'static str) -> Builtin {
+    Builtin {
+        platform: Platform::Jvm,
+        ..common(name, package)
+    }
+}
+
+/// The one built-in name-to-package table: `class_identity`, `intrinsic` and
+/// the default-import checks all read it. A typealias is listed under its
+/// Kotlin package.
+///
+/// shortcut: `Platform::Jvm` names resolve on every platform, since files
+/// carry no source set yet; upgrade when they do.
+pub(crate) const KOTLIN_BUILTINS: &[Builtin] = &[
+    common("Annotation", "kotlin"),
+    common("Any", "kotlin"),
+    common("Array", "kotlin"),
+    common("Boolean", "kotlin"),
+    common("BooleanArray", "kotlin"),
+    common("Byte", "kotlin"),
+    common("ByteArray", "kotlin"),
+    common("Char", "kotlin"),
+    common("CharArray", "kotlin"),
+    common("CharSequence", "kotlin"),
+    common("Cloneable", "kotlin"),
+    common("Comparable", "kotlin"),
+    common("Double", "kotlin"),
+    common("DoubleArray", "kotlin"),
+    common("Enum", "kotlin"),
+    common("Float", "kotlin"),
+    common("FloatArray", "kotlin"),
+    common("Function", "kotlin"),
+    common("Int", "kotlin"),
+    common("IntArray", "kotlin"),
+    common("Lazy", "kotlin"),
+    common("Long", "kotlin"),
+    common("LongArray", "kotlin"),
+    common("Nothing", "kotlin"),
+    common("Number", "kotlin"),
+    common("Pair", "kotlin"),
+    common("Result", "kotlin"),
+    common("Short", "kotlin"),
+    common("ShortArray", "kotlin"),
+    common("String", "kotlin"),
+    common("Throwable", "kotlin"),
+    common("Triple", "kotlin"),
+    common("UByte", "kotlin"),
+    common("UByteArray", "kotlin"),
+    common("UInt", "kotlin"),
+    common("UIntArray", "kotlin"),
+    common("ULong", "kotlin"),
+    common("ULongArray", "kotlin"),
+    common("UShort", "kotlin"),
+    common("UShortArray", "kotlin"),
+    common("Unit", "kotlin"),
+    alias("ArithmeticException", "kotlin", "java.lang"),
+    alias("AssertionError", "kotlin", "java.lang"),
+    alias("AutoCloseable", "kotlin", "java.lang"),
+    alias("ClassCastException", "kotlin", "java.lang"),
+    alias("Error", "kotlin", "java.lang"),
+    alias("Exception", "kotlin", "java.lang"),
+    alias("IllegalArgumentException", "kotlin", "java.lang"),
+    alias("IllegalStateException", "kotlin", "java.lang"),
+    alias("IndexOutOfBoundsException", "kotlin", "java.lang"),
+    alias("NullPointerException", "kotlin", "java.lang"),
+    alias("NumberFormatException", "kotlin", "java.lang"),
+    alias("RuntimeException", "kotlin", "java.lang"),
+    alias("UnsupportedOperationException", "kotlin", "java.lang"),
+    alias("Comparator", "kotlin", "java.util"),
+    alias("ConcurrentModificationException", "kotlin", "java.util"),
+    alias("NoSuchElementException", "kotlin", "java.util"),
+    common("Collection", "kotlin.collections"),
+    common("Iterable", "kotlin.collections"),
+    common("Iterator", "kotlin.collections"),
+    common("List", "kotlin.collections"),
+    common("ListIterator", "kotlin.collections"),
+    common("Map", "kotlin.collections"),
+    common("Map.Entry", "kotlin.collections"),
+    common("MutableCollection", "kotlin.collections"),
+    common("MutableIterable", "kotlin.collections"),
+    common("MutableIterator", "kotlin.collections"),
+    common("MutableList", "kotlin.collections"),
+    common("MutableListIterator", "kotlin.collections"),
+    common("MutableMap", "kotlin.collections"),
+    common("MutableMap.MutableEntry", "kotlin.collections"),
+    common("MutableSet", "kotlin.collections"),
+    common("Set", "kotlin.collections"),
+    alias("ArrayList", "kotlin.collections", "java.util"),
+    alias("HashMap", "kotlin.collections", "java.util"),
+    alias("HashSet", "kotlin.collections", "java.util"),
+    alias("LinkedHashMap", "kotlin.collections", "java.util"),
+    alias("LinkedHashSet", "kotlin.collections", "java.util"),
+    common("Sequence", "kotlin.sequences"),
+    common("MatchResult", "kotlin.text"),
+    common("Regex", "kotlin.text"),
+    alias("Appendable", "kotlin.text", "java.lang"),
+    alias("StringBuilder", "kotlin.text", "java.lang"),
+    common("CharProgression", "kotlin.ranges"),
+    common("CharRange", "kotlin.ranges"),
+    common("ClosedRange", "kotlin.ranges"),
+    common("IntProgression", "kotlin.ranges"),
+    common("IntRange", "kotlin.ranges"),
+    common("LongProgression", "kotlin.ranges"),
+    common("LongRange", "kotlin.ranges"),
+    jvm_only("Class", "java.lang"),
+    jvm_only("Object", "java.lang"),
+    jvm_only("Runnable", "java.lang"),
+    jvm_only("Thread", "java.lang"),
+];
+
+/// The packages every Kotlin file star-imports by default, with the platform
+/// that adds them. `kotlin.math` is not one.
+pub(crate) const DEFAULT_IMPORT_PACKAGES: &[(&str, Platform)] = &[
+    ("kotlin", Platform::Common),
+    ("kotlin.annotation", Platform::Common),
+    ("kotlin.collections", Platform::Common),
+    ("kotlin.comparisons", Platform::Common),
+    ("kotlin.io", Platform::Common),
+    ("kotlin.ranges", Platform::Common),
+    ("kotlin.sequences", Platform::Common),
+    ("kotlin.text", Platform::Common),
+    ("kotlin.jvm", Platform::Jvm),
+    ("java.lang", Platform::Jvm),
+];
+
+/// Whether names declared directly in `package` need no import.
+pub(crate) fn is_default_import_package(package: &str) -> bool {
+    DEFAULT_IMPORT_PACKAGES
+        .iter()
+        .any(|(default_package, _)| *default_package == package)
+}
+
+/// The built-in `name` (a dotted path for a nested one, `Map.Entry`).
+pub(crate) fn builtin(name: &str) -> Option<&'static Builtin> {
+    KOTLIN_BUILTINS.iter().find(|builtin| builtin.name == name)
+}
+
 /// The package of a type visible without an import.
 pub(crate) fn builtin_package(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "Collection"
-        | "Iterable"
-        | "Iterator"
-        | "List"
-        | "ListIterator"
-        | "Map"
-        | "MutableCollection"
-        | "MutableIterable"
-        | "MutableIterator"
-        | "MutableList"
-        | "MutableListIterator"
-        | "MutableMap"
-        | "MutableSet"
-        | "Set"
-        | "Map.Entry"
-        | "MutableMap.MutableEntry" => "kotlin.collections",
-        "Sequence" => "kotlin.sequences",
-        "Appendable" | "MatchResult" | "Regex" => "kotlin.text",
-        "CharProgression" | "CharRange" | "ClosedRange" | "IntProgression" | "IntRange"
-        | "LongProgression" | "LongRange" => "kotlin.ranges",
-        "AutoCloseable"
-        | "Class"
-        | "Error"
-        | "Exception"
-        | "IllegalArgumentException"
-        | "IllegalStateException"
-        | "IndexOutOfBoundsException"
-        | "NullPointerException"
-        | "Object"
-        | "RuntimeException"
-        | "Runnable"
-        | "StringBuilder"
-        | "Thread"
-        | "UnsupportedOperationException" => "java.lang",
-        "Any" | "Array" | "Boolean" | "BooleanArray" | "Byte" | "ByteArray" | "Char"
-        | "CharArray" | "CharSequence" | "Cloneable" | "Comparable" | "Comparator" | "Double"
-        | "DoubleArray" | "Enum" | "Float" | "FloatArray" | "Int" | "IntArray" | "Lazy"
-        | "Long" | "LongArray" | "Nothing" | "Number" | "Pair" | "Result" | "Short"
-        | "ShortArray" | "String" | "Throwable" | "Triple" | "Unit" => "kotlin",
-        _ => return None,
-    })
+    builtin(name).map(|builtin| builtin.package)
 }
 
 /// Whether the outer head of `text` is a function type. Reads a leading type

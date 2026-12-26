@@ -117,7 +117,6 @@ const LITERAL_PATTERNS: &[Bypass] = &[
         pattern: "split('<')",
         allowed: &[
             ("src/features/hover.rs", 1),
-            ("src/indexer/infer/type_subst.rs", 1),
             ("src/indexer/jar.rs", 1),
             ("src/parser.rs", 1),
             ("src/resolver/infer.rs", 2),
@@ -144,13 +143,13 @@ const LITERAL_PATTERNS: &[Bypass] = &[
     },
     Bypass {
         pattern: "type_args_inner(",
-        allowed: &[("src/indexer/infer/type_subst.rs", 7)],
+        allowed: &[("src/indexer/infer/type_subst.rs", 5)],
     },
     Bypass {
         pattern: "split_top_level_commas(",
         allowed: &[
             ("src/indexer/infer/chain.rs", 1),
-            ("src/indexer/infer/type_subst.rs", 6),
+            ("src/indexer/infer/type_subst.rs", 4),
         ],
     },
     Bypass {
@@ -158,7 +157,6 @@ const LITERAL_PATTERNS: &[Bypass] = &[
         allowed: &[
             ("src/features/hover.rs", 1),
             ("src/indexer/infer/chain.rs", 4),
-            ("src/indexer/infer/cst_lambda.rs", 1),
             ("src/indexer/infer/expr_type.rs", 1),
             ("src/indexer/infer/type_subst.rs", 2),
             ("src/indexer/lookup.rs", 1),
@@ -180,7 +178,7 @@ const LITERAL_PATTERNS: &[Bypass] = &[
         pattern: "build_ext_fn_type_subst(",
         allowed: &[
             ("src/indexer/infer/chain.rs", 1),
-            ("src/indexer/infer/cst_lambda.rs", 2),
+            ("src/indexer/infer/cst_lambda.rs", 1),
             ("src/indexer/infer/expr_type.rs", 1),
             ("src/indexer/infer/type_subst.rs", 2),
         ],

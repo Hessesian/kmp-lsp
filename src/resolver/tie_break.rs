@@ -9,7 +9,6 @@ use tower_lsp::lsp_types::{Location, Url};
 use crate::indexer::Indexer;
 
 use super::fd::import_package_prefix;
-use super::imports::KOTLIN_DEFAULT_IMPORT_PACKAGES;
 use super::package::location_package;
 
 /// Package prefixes that can never be a legitimate app-facing reference of
@@ -144,7 +143,7 @@ fn default_kotlin_import_tie_break(
         .iter()
         .filter(|location| {
             location_package(indexer, location)
-                .is_some_and(|pkg| KOTLIN_DEFAULT_IMPORT_PACKAGES.contains(&pkg.as_str()))
+                .is_some_and(|pkg| crate::kotlin_type::is_default_import_package(&pkg))
         })
         .cloned()
         .collect();
