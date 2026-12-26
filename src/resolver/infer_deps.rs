@@ -7,8 +7,8 @@ use tower_lsp::lsp_types::{SymbolKind, Url};
 
 use super::{infer_variable_type_from_cst, infer_variable_type_raw};
 use crate::indexer::infer::deps::{
-    CallShape, CallableInfo, ExtensionCallable, InferDeps, MemberReturn, MemberTypeParameters,
-    OuterScopedParams, ReceiverCall,
+    CallShape, CallableInfo, ExtensionCallable, InferDeps, MemberCall, MemberReturn,
+    MemberTypeParameters, OuterScopedParams, ReceiverCall,
 };
 use crate::indexer::infer::sig::{collect_signature, find_fun_params_text_fast};
 use crate::indexer::{Indexer, MAX_BY_NAME_DEFS};
@@ -62,6 +62,7 @@ impl InferDeps for Indexer {
             class_name,
             method_name,
             Some(uri),
+            None,
         )
         .declared()
         .map_or(crate::detail_text::ReturnNullability::Unknown, |declared| {
@@ -148,6 +149,7 @@ impl InferDeps for Indexer {
         &self,
         class_name: &str,
         method_name: &str,
+        call: Option<&MemberCall>,
         uri: &Url,
     ) -> MemberReturn<(String, Url)> {
         if let Some(type_name) = synthetic_enum_method(self, class_name, method_name) {
@@ -164,6 +166,7 @@ impl InferDeps for Indexer {
             class_name,
             method_name,
             Some(uri),
+            call,
         )
         .map(|declared| {
             let declared_in = declared.declared_in.unwrap_or_else(|| uri.clone());
@@ -176,7 +179,7 @@ impl InferDeps for Indexer {
         method_name: &str,
         uri: &Url,
     ) -> Option<String> {
-        self.find_method_return_type_with_origin_for_type(class_name, method_name, uri)
+        self.find_method_return_type_with_origin_for_type(class_name, method_name, None, uri)
             .declared()
             .map(|(type_name, _)| type_name)
     }

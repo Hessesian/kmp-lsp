@@ -1279,6 +1279,7 @@ fn resolve_member_type_on_fallback_when_class_params_unindexed() {
     let result = resolve_member_type_on(
         "ResultState.Success<Optional<FamilyAccount>>",
         "value",
+        None,
         &deps,
         &tower_lsp::lsp_types::Url::parse("file:///test/T.kt").unwrap(),
     );
@@ -1353,6 +1354,7 @@ fn resolve_member_type_on_fallback_method_return_unindexed() {
     let result = resolve_member_type_on(
         "Optional<FamilyAccount>",
         "getOrNull",
+        None,
         &deps,
         &tower_lsp::lsp_types::Url::parse("file:///test/T.kt").unwrap(),
     );

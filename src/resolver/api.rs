@@ -25,7 +25,7 @@
 
 use tower_lsp::lsp_types::{Location, Url};
 
-use crate::indexer::infer::deps::MemberReturn;
+use crate::indexer::infer::deps::{MemberCall, MemberReturn};
 use crate::indexer::Indexer;
 
 use super::infer::{
@@ -167,6 +167,7 @@ pub(crate) trait Resolver {
         type_name: &str,
         method_name: &str,
         from_uri: Option<&Url>,
+        call: Option<&MemberCall>,
     ) -> MemberReturn<DeclaredReturn>;
 
     /// [`Self::method_return_type_declared`] without the file the type was
@@ -178,7 +179,7 @@ pub(crate) trait Resolver {
         method_name: &str,
         from_uri: Option<&Url>,
     ) -> Option<ReturnType> {
-        self.method_return_type_declared(type_name, method_name, from_uri)
+        self.method_return_type_declared(type_name, method_name, from_uri, None)
             .declared()
             .map(|declared| ReturnType(declared.type_name))
     }
@@ -251,17 +252,18 @@ impl Resolver for Indexer {
         type_name: &str,
         method_name: &str,
         from_uri: Option<&Url>,
+        call: Option<&MemberCall>,
     ) -> MemberReturn<DeclaredReturn> {
-        find_method_return_type_declared(self, type_name, method_name, from_uri).or_if_not_declared(
-            || {
+        find_method_return_type_declared(self, type_name, method_name, from_uri, call)
+            .or_if_not_declared(|| {
                 find_method_return_type_via_supertypes_declared(
                     self,
                     type_name,
                     method_name,
                     from_uri,
+                    call,
                 )
-            },
-        )
+            })
     }
 
     fn receiver_type_agreement(

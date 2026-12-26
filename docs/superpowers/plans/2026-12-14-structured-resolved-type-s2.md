@@ -38,7 +38,7 @@
 - JVM-only defaults (`Thread`, `Class`, `Object`, `Runnable`) are marked in the table but resolve on every platform: there is no per-file source-set data yet.
 - Star-import ambiguity (two explicit star imports providing one name) is not detected; it belongs to the `Resolution<T>` ambiguity track.
 - A lambda's declared parameter text carries no file, so it is lowered in the caller: a parameter type the caller cannot see binds nothing.
-- Member overloads that declare different returns give no return for every member lookup, not only operators.
+- Member overloads that declare different returns and that the call's argument count, labels and argument classes do not narrow to one return are `Ambiguous` for every member lookup, not only operators. Subtyping between user classes is still walked by class name. The index records no parameters for `operator fun` members, so operator overloads are never narrowed.
 - An operator extension on a built-in (`operator fun Int.plus(Money)`) is not looked up; the receiver lookup is by name.
 - A `for` loop still recognises a collection holder by its spelling, and `extension_get_value_type` matches its receiver by spelling.
 - The table moved to `kotlin_type.rs` unchanged with the I3 step, which needed `Map.Entry`; its contents changed last.

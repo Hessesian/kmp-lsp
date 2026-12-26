@@ -836,6 +836,18 @@ pub(crate) fn builtin(name: &str) -> Option<&'static Builtin> {
     KOTLIN_BUILTINS.iter().find(|builtin| builtin.name == name)
 }
 
+/// What a final `kotlin` built-in is a subtype of besides `Any`; no other
+/// class can be. `None` for a built-in that other classes may extend.
+pub(crate) fn final_builtin_supertypes(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "String" => &["Comparable", "CharSequence"],
+        "Int" | "Long" | "Short" | "Byte" | "Double" | "Float" => &["Number", "Comparable"],
+        "Char" | "Boolean" => &["Comparable"],
+        "Unit" => &[],
+        _ => return None,
+    })
+}
+
 /// The package of a type visible without an import.
 pub(crate) fn builtin_package(name: &str) -> Option<&'static str> {
     builtin(name).map(|builtin| builtin.package)

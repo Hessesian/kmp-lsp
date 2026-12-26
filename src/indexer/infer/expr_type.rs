@@ -49,7 +49,7 @@ use super::chain::{
     resolve_field_type_on, resolve_method_return_type_on, trailing_lambda_last_expression,
 };
 use super::cst_symbol::{local_binding_at, local_binding_of, DestructuredValue, LocalBinding};
-use super::deps::{CallShape, InferDeps, MemberReturn, ReceiverCall};
+use super::deps::{CallArgument, CallShape, InferDeps, MemberCall, MemberReturn, ReceiverCall};
 use super::lambda::LAMBDA_RESULT_FNS;
 use super::type_subst::build_ext_fn_type_subst;
 use crate::detail_text::ReturnNullability;
@@ -889,7 +889,7 @@ fn member_get_value_type(
     delegate_uri: &Url,
 ) -> Option<ResolvedType> {
     let (value_type, written_in) =
-        resolve_method_return_type_on(holder, delegate_type, "getValue", deps, delegate_uri)
+        resolve_method_return_type_on(holder, delegate_type, "getValue", None, deps, delegate_uri)
             .declared()?;
     let nullability =
         deps.find_method_return_nullability_for_type(holder, "getValue", delegate_uri);
@@ -1070,10 +1070,14 @@ fn infer_member_access_type(
     if nav_is_call_callee(node) {
         // I4: the member's return is read in the file that declared it, as a
         // field's is below.
+        let call = node
+            .parent()
+            .map(|call_expr| super::chain::member_call_of(call_expr, bytes, deps, uri));
         let on_receiver = resolve_method_return_type_on(
             &lookup_name,
             &receiver_type,
             &member,
+            call.as_ref(),
             deps,
             &receiver_uri,
         );
@@ -1268,6 +1272,20 @@ impl Operator {
         })
     }
 
+    /// The value parameters its `operator fun` takes.
+    fn parameter_count(self) -> usize {
+        match self {
+            Operator::Not | Operator::UnaryMinus | Operator::UnaryPlus => 0,
+            Operator::Plus
+            | Operator::Minus
+            | Operator::Times
+            | Operator::Div
+            | Operator::Rem
+            | Operator::RangeTo
+            | Operator::RangeUntil => 1,
+        }
+    }
+
     fn function_name(self) -> &'static str {
         match self {
             Operator::Plus => "plus",
@@ -1318,7 +1336,7 @@ fn operator_result<D: InferDeps>(
     }
     let left_class = class_of(left, deps)?;
     let Some(left_name) = left_class.kotlin_name() else {
-        return declared_operator_result(operator, left, deps, uri);
+        return declared_operator_result(operator, left, right, deps, uri);
     };
     let right_name = right
         .filter(|right| !right.is_nullable())
@@ -1345,15 +1363,30 @@ fn class_of(resolved: &ResolvedType, deps: &impl InferDeps) -> Option<ClassIdent
 fn declared_operator_result<D: InferDeps>(
     operator: Operator,
     left: &ResolvedType,
+    right: Option<&ResolvedType>,
     deps: &D,
     uri: &Url,
 ) -> Option<ResolvedType> {
     let (receiver_type, receiver_uri) = with_origin(left, uri);
     let lookup_name = receiver_type.dotted_ident_prefix();
+    let call = MemberCall {
+        shape: CallShape {
+            arg_count: operator.parameter_count(),
+            trailing_lambda: false,
+        },
+        arguments: right
+            .map(|right| CallArgument {
+                label: None,
+                value_type: Some(identified(right, deps)),
+            })
+            .into_iter()
+            .collect(),
+    };
     resolve_method_return_type_on(
         &lookup_name,
         &receiver_type,
         operator.function_name(),
+        Some(&call),
         deps,
         &receiver_uri,
     )

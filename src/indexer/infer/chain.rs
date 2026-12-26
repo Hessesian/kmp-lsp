@@ -7,11 +7,11 @@ use crate::node_ext::NodeExt;
 use crate::queries::{
     KIND_CALL_EXPR, KIND_CALL_SUFFIX, KIND_CLASS_DECL, KIND_LAMBDA_LIT, KIND_NAV_EXPR,
     KIND_NAV_SUFFIX, KIND_OBJECT_DECL, KIND_SIMPLE_IDENT, KIND_STATEMENTS, KIND_THIS_EXPR,
-    KIND_TYPE_IDENT, KIND_VALUE_ARGS,
+    KIND_TYPE_IDENT, KIND_VALUE_ARG, KIND_VALUE_ARGS,
 };
 use crate::StrExt;
 
-use super::deps::{InferDeps, MemberReturn};
+use super::deps::{CallArgument, InferDeps, MemberCall, MemberReturn};
 use super::lambda::{
     GENERIC_FACTORY_FNS, LAMBDA_RESULT_FNS, NUMERIC_CONVERSION_FNS, SCOPE_FUNCTIONS,
 };
@@ -145,7 +145,7 @@ pub(super) fn forward_resolve_segments(
     // already resolved the type (avoids false dedup when the Suffix found nothing).
     let mut last_suffix_resolved = false;
 
-    for segment in segments {
+    for (index, segment) in segments.iter().enumerate() {
         match segment {
             NavSegment::Root(node) => {
                 current_type = resolve_root_node_type(*node, bytes, deps, uri);
@@ -170,7 +170,14 @@ pub(super) fn forward_resolve_segments(
                 }
                 last_suffix_resolved = false;
                 if let Some(ref cur) = current_type {
-                    let member = resolve_member_type_on(cur, name, deps, &current_uri);
+                    let call = match segments.get(index + 1) {
+                        Some(NavSegment::CallExpr(call_node)) => {
+                            Some(member_call_of(*call_node, bytes, deps, uri))
+                        }
+                        _ => None,
+                    };
+                    let member =
+                        resolve_member_type_on(cur, name, call.as_ref(), deps, &current_uri);
                     if let MemberReturn::Declared((resolved, declaring_uri)) = member {
                         current_type = Some(resolved);
                         current_uri = declaring_uri;
@@ -201,7 +208,8 @@ pub(super) fn forward_resolve_segments(
                         continue;
                     }
                     if let Some(ref cur) = current_type {
-                        match resolve_member_type_on(cur, name, deps, &current_uri) {
+                        let call = member_call_of(*call_node, bytes, deps, uri);
+                        match resolve_member_type_on(cur, name, Some(&call), deps, &current_uri) {
                             MemberReturn::Declared((resolved, declaring_uri)) => {
                                 current_type = Some(resolved);
                                 current_uri = declaring_uri;
@@ -454,6 +462,7 @@ pub(super) fn cst_forward_resolve_receiver_type(
 pub(super) fn resolve_member_type_on(
     current_type: &str,
     member: &str,
+    call: Option<&MemberCall>,
     deps: &impl InferDeps,
     uri: &Url,
 ) -> MemberReturn<(String, Url)> {
@@ -462,8 +471,49 @@ pub(super) fn resolve_member_type_on(
     };
     let field = resolve_field_type_on(&class_name, current_type, member, deps, uri);
     MemberReturn::from_lookup(field).or_if_not_declared(|| {
-        resolve_method_return_type_on(&class_name, current_type, member, deps, uri)
+        resolve_method_return_type_on(&class_name, current_type, member, call, deps, uri)
     })
+}
+
+/// The arguments `call_expr` passes, each typed once, to choose an overload.
+pub(super) fn member_call_of(
+    call_expr: tree_sitter::Node<'_>,
+    bytes: &[u8],
+    deps: &impl InferDeps,
+    uri: &Url,
+) -> MemberCall {
+    let arguments = call_expr
+        .find_value_arguments()
+        .map(|list| {
+            list.children_of_kind(KIND_VALUE_ARG)
+                .into_iter()
+                .map(|argument| call_argument(argument, bytes, deps, uri))
+                .collect()
+        })
+        .unwrap_or_default();
+    MemberCall {
+        shape: super::cst_lambda::call_shape_of(call_expr, bytes),
+        arguments,
+    }
+}
+
+fn call_argument(
+    argument: tree_sitter::Node<'_>,
+    bytes: &[u8],
+    deps: &impl InferDeps,
+    uri: &Url,
+) -> CallArgument {
+    let mut cursor = argument.walk();
+    let expression = argument.named_children(&mut cursor).last();
+    let value_type = expression
+        .and_then(|expression| {
+            super::expr_type::infer_expr_type_resolved(expression, bytes, deps, uri)
+        })
+        .map(|resolved| super::expr_type::identified(&resolved, deps));
+    CallArgument {
+        label: argument.named_arg_label(bytes),
+        value_type,
+    }
 }
 
 /// The receiver's own type name, capitalised if the inferred string was a
@@ -573,11 +623,12 @@ pub(super) fn resolve_method_return_type_on(
     lookup_name: &str,
     current_type: &str,
     member: &str,
+    call: Option<&MemberCall>,
     deps: &impl InferDeps,
     uri: &Url,
 ) -> MemberReturn<(String, Url)> {
     let (return_type, declared_in) =
-        match deps.find_method_return_type_with_origin_for_type(lookup_name, member, uri) {
+        match deps.find_method_return_type_with_origin_for_type(lookup_name, member, call, uri) {
             MemberReturn::Declared(declared) => declared,
             MemberReturn::Ambiguous => return MemberReturn::Ambiguous,
             MemberReturn::NotDeclared => return MemberReturn::NotDeclared,
@@ -1050,9 +1101,11 @@ fn receiver_based_method<D: InferDeps>(ctx: &CallCtx<'_, D>) -> StrategyVerdict 
     if effective_type.is_empty() {
         return StrategyVerdict::NotApplicable;
     }
+    let call = member_call_of(ctx.node, ctx.bytes, ctx.deps, ctx.uri);
     let (raw_return, return_origin) = match ctx.deps.find_method_return_type_with_origin_for_type(
         &effective_type,
         ctx.fn_name,
+        Some(&call),
         ctx.uri,
     ) {
         MemberReturn::Declared(declared) => declared,

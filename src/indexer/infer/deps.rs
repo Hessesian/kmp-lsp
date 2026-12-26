@@ -117,6 +117,21 @@ impl<T> MemberReturn<T> {
     }
 }
 
+/// One value argument of a call: its label, and its identified type when
+/// one is known.
+#[derive(Debug, Clone)]
+pub(crate) struct CallArgument {
+    pub(crate) label: Option<String>,
+    pub(crate) value_type: Option<crate::kotlin_type::ResolvedType>,
+}
+
+/// The arguments a member call passes, which choose among overloads.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MemberCall {
+    pub(crate) shape: CallShape,
+    pub(crate) arguments: Vec<CallArgument>,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct CallShape {
     pub(crate) arg_count: usize,
@@ -356,10 +371,13 @@ pub(crate) trait InferDeps {
     /// return type was written in — the scope its type NAME must be resolved
     /// against (see `ResolvedType::declaring_uri_or`). `uri` (the caller) when the
     /// lookup does not report a file (a JAR or extension-registry answer).
+    ///
+    /// `call`, when given, narrows overloads to those it could call.
     fn find_method_return_type_with_origin_for_type(
         &self,
         class_name: &str,
         method_name: &str,
+        _call: Option<&MemberCall>,
         uri: &Url,
     ) -> MemberReturn<(String, Url)> {
         MemberReturn::from_lookup(
