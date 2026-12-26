@@ -188,11 +188,53 @@ fn infer_elvis_type(
     depth: usize,
     form: TypeTextForm,
 ) -> Option<ResolvedType> {
+    infer_elvis_forms(node, bytes, deps, uri, depth)?.in_form(form)
+}
+
+/// A type in both forms an expression reports it, from one inference (I7).
+struct BothForms {
+    as_written: ResolvedType,
+    /// `None` when the bare name has no head to report (a function type).
+    bare_name: Option<ResolvedType>,
+}
+
+impl BothForms {
+    fn in_form(self, form: TypeTextForm) -> Option<ResolvedType> {
+        match form {
+            TypeTextForm::AsWritten => Some(self.as_written),
+            TypeTextForm::BareName => self.bare_name,
+        }
+    }
+
+    fn with_nullability(self, is_nullable: bool) -> BothForms {
+        let apply = |resolved: ResolvedType| {
+            if is_nullable {
+                resolved.nullable()
+            } else {
+                resolved.without_null()
+            }
+        };
+        BothForms {
+            as_written: apply(self.as_written),
+            bare_name: self.bare_name.map(apply),
+        }
+    }
+}
+
+/// [`infer_elvis_type`] in both forms, each operand inferred once.
+fn infer_elvis_forms(
+    node: Node<'_>,
+    bytes: &[u8],
+    deps: &impl InferDeps,
+    uri: &Url,
+    depth: usize,
+) -> Option<BothForms> {
     let mut cursor = node.walk();
     let mut operands = node.named_children(&mut cursor);
     let left = operands.next()?;
     let right = operands.last()?;
-    let non_null_left = infer_initializer_type(left, bytes, deps, uri, depth + 1)?.without_null();
+    let left_forms = infer_both_forms(left, bytes, deps, uri, depth + 1)?;
+    let non_null_left = left_forms.as_written.without_null();
     let is_nullable = if is_nothing_typed(right, bytes, deps, uri) {
         false
     } else if reports_its_nullability(right, bytes, deps, uri, depth + 1) {
@@ -201,17 +243,41 @@ fn infer_elvis_type(
     } else {
         return None;
     };
-    let left_type = match form {
-        TypeTextForm::AsWritten => non_null_left,
-        TypeTextForm::BareName => {
-            infer_expr_type_at_depth(left, bytes, deps, uri, depth + 1)?.without_null()
+    Some(left_forms.with_nullability(is_nullable))
+}
+
+/// `expression`'s type as written and as an expression reports it.
+fn infer_both_forms(
+    expression: Node<'_>,
+    bytes: &[u8],
+    deps: &impl InferDeps,
+    uri: &Url,
+    depth: usize,
+) -> Option<BothForms> {
+    if depth >= crate::util::MAX_CST_DESCENT_DEPTH {
+        crate::util::report_cst_depth_exceeded!("infer_both_forms", expression);
+        return None;
+    }
+    match expression.kind() {
+        KIND_SIMPLE_IDENT => {
+            let typed = infer_ident_typed(expression, bytes, deps, uri, depth)?;
+            Some(BothForms {
+                bare_name: typed.clone().in_form(TypeTextForm::BareName),
+                as_written: typed.in_form(TypeTextForm::AsWritten)?,
+            })
         }
-    };
-    Some(if is_nullable {
-        left_type.nullable()
-    } else {
-        left_type
-    })
+        KIND_ELVIS_EXPR => infer_elvis_forms(expression, bytes, deps, uri, depth),
+        KIND_PARENTHESIZED_EXPR => {
+            infer_both_forms(expression.named_child(0)?, bytes, deps, uri, depth + 1)
+        }
+        _ => {
+            let resolved = infer_expr_type_at_depth(expression, bytes, deps, uri, depth)?;
+            Some(BothForms {
+                as_written: resolved.clone(),
+                bare_name: Some(resolved),
+            })
+        }
+    }
 }
 
 /// The one type both sides have, `None` when they are not the same class.
@@ -389,6 +455,36 @@ fn infer_ident_type_in_form(
     depth: usize,
     form: TypeTextForm,
 ) -> Option<ResolvedType> {
+    infer_ident_typed(node, bytes, deps, uri, depth)?.in_form(form)
+}
+
+/// Where an identifier's type comes from, which decides how it is reported.
+#[derive(Clone)]
+enum IdentType {
+    /// A declaration's type: an expression reports its bare name.
+    Declared(ResolvedType),
+    /// A lambda parameter's contextual type, or a class name standing for
+    /// itself: reported as is in either form.
+    Fixed(ResolvedType),
+}
+
+impl IdentType {
+    fn in_form(self, form: TypeTextForm) -> Option<ResolvedType> {
+        match (self, form) {
+            (IdentType::Declared(declared), TypeTextForm::BareName) => declared.bare(),
+            (IdentType::Declared(resolved), TypeTextForm::AsWritten)
+            | (IdentType::Fixed(resolved), _) => Some(resolved),
+        }
+    }
+}
+
+fn infer_ident_typed(
+    node: Node<'_>,
+    bytes: &[u8],
+    deps: &impl InferDeps,
+    uri: &Url,
+    depth: usize,
+) -> Option<IdentType> {
     let name = node.utf8_text_owned(bytes)?;
     let start = node.start_position();
     let col = crate::text_utils::ts_byte_col_to_utf16(bytes, &[], start.row, start.column);
@@ -404,7 +500,7 @@ fn infer_ident_type_in_form(
     );
     if !binding_states_its_own_type {
         if let Some(inferred) = deps.find_contextual_type(&name, uri, start.row, col) {
-            return Some(lower(&inferred, uri));
+            return Some(IdentType::Fixed(lower(&inferred, uri)));
         }
     }
     let declared = match infer_binding_type(binding, bytes, deps, uri, depth) {
@@ -415,13 +511,11 @@ fn infer_ident_type_in_form(
             .map(|type_text| lower(&type_text, uri)),
     };
     if let Some(declared) = declared {
-        return match form {
-            TypeTextForm::BareName => declared.bare(),
-            TypeTextForm::AsWritten => Some(declared),
-        };
+        return Some(IdentType::Declared(declared));
     }
     if name.starts_with_uppercase() && deps.has_type_definition(&name) {
-        return Some(ResolvedType::named(&name, uri));
+        // I1: a class name used as a value, resolved where it is written.
+        return Some(IdentType::Fixed(ResolvedType::named(&name, uri)));
     }
     None
 }
@@ -1105,14 +1199,14 @@ fn infer_if_expr_type<D: InferDeps>(
         .into_iter();
     let then_expr = bodies.next()?.child(0)?;
     let else_expr = bodies.next()?.child(0)?;
-    let then_type = infer_expr_type_at_depth(then_expr, bytes, deps, uri, depth + 1)?;
-    let else_type = infer_expr_type_at_depth(else_expr, bytes, deps, uri, depth + 1)?;
-    let is_nullable = joined(&then_type, &else_type, deps)?.is_nullable();
-    Some(if is_nullable {
-        then_type.nullable()
-    } else {
-        then_type
-    })
+    // The branches agree as written, `?` and arguments included (I5); the
+    // answer is reported as an expression.
+    let then_forms = infer_both_forms(then_expr, bytes, deps, uri, depth + 1)?;
+    let else_forms = infer_both_forms(else_expr, bytes, deps, uri, depth + 1)?;
+    let is_nullable = joined(&then_forms.as_written, &else_forms.as_written, deps)?.is_nullable();
+    then_forms
+        .with_nullability(is_nullable)
+        .in_form(TypeTextForm::BareName)
 }
 
 /// `(expr)`: the parenthesized form has the same type as its inner expression.
