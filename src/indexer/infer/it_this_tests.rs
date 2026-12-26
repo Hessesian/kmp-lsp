@@ -1283,7 +1283,7 @@ fn resolve_member_type_on_fallback_when_class_params_unindexed() {
         &tower_lsp::lsp_types::Url::parse("file:///test/T.kt").unwrap(),
     );
     assert_eq!(
-        result.map(|(ty, _)| ty).as_deref(),
+        result.declared().map(|(ty, _)| ty).as_deref(),
         Some("Optional<FamilyAccount>"),
         "unindexed class params: field 'T' with empty subst must fall back to first type arg"
     );
@@ -1357,7 +1357,7 @@ fn resolve_member_type_on_fallback_method_return_unindexed() {
         &tower_lsp::lsp_types::Url::parse("file:///test/T.kt").unwrap(),
     );
     assert_eq!(
-        result.map(|(ty, _)| ty).as_deref(),
+        result.declared().map(|(ty, _)| ty).as_deref(),
         Some("FamilyAccount"),
         "unindexed Optional params: getOrNull returning T? must fall back to FamilyAccount"
     );

@@ -49,7 +49,7 @@ use super::chain::{
     resolve_field_type_on, resolve_method_return_type_on, trailing_lambda_last_expression,
 };
 use super::cst_symbol::{local_binding_at, local_binding_of, DestructuredValue, LocalBinding};
-use super::deps::{CallShape, InferDeps, ReceiverCall};
+use super::deps::{CallShape, InferDeps, MemberReturn, ReceiverCall};
 use super::lambda::LAMBDA_RESULT_FNS;
 use super::type_subst::build_ext_fn_type_subst;
 use crate::detail_text::ReturnNullability;
@@ -889,7 +889,8 @@ fn member_get_value_type(
     delegate_uri: &Url,
 ) -> Option<ResolvedType> {
     let (value_type, written_in) =
-        resolve_method_return_type_on(holder, delegate_type, "getValue", deps, delegate_uri)?;
+        resolve_method_return_type_on(holder, delegate_type, "getValue", deps, delegate_uri)
+            .declared()?;
     let nullability =
         deps.find_method_return_nullability_for_type(holder, "getValue", delegate_uri);
     let value_type = lower(&value_type, &written_in);
@@ -1076,8 +1077,11 @@ fn infer_member_access_type(
             deps,
             &receiver_uri,
         );
-        if let Some(declared) = on_receiver {
-            return Some(lower_with_origin(declared));
+        match on_receiver {
+            MemberReturn::Declared(declared) => return Some(lower_with_origin(declared)),
+            // Undecided overloads are no type, never another class's function.
+            MemberReturn::Ambiguous => return None,
+            MemberReturn::NotDeclared => {}
         }
         // shortcut: the by-name fallbacks (`Resolver::function_return_type`'s
         // reachable then by-name lookup) report no file, so their text is read
@@ -1353,6 +1357,7 @@ fn declared_operator_result<D: InferDeps>(
         deps,
         &receiver_uri,
     )
+    .declared()
     .map(lower_with_origin)
 }
 

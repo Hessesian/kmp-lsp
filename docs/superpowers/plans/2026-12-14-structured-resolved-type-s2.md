@@ -21,6 +21,7 @@
    - **I5** Two types agree only when `same_type` is `Same`, plus an outer-`?` check where it matters. `Undetermined` means no type.
    - **I6** One built-in name-to-package table, `KOTLIN_BUILTINS` in `src/kotlin_type.rs`, used by `class_identity`, `intrinsic` and the default-import checks; it replaces `KOTLIN_BUILTIN_TYPES`. A typealias is listed under its Kotlin package (`kotlin.Exception`, not `java.lang`), and its JVM class is the same class. This supersedes Task 1's "the `java.lang` run is `java.lang`".
    - **I7** Each subexpression is inferred once per visit.
+   - **MemberReturn** A member lookup answers `Declared`, `Ambiguous` or `NotDeclared`. Only `NotDeclared` may fall back to a by-name lookup; `Ambiguous` overloads are no type, so another class's function of that name never answers. Overloads are first narrowed by the call: argument count, named arguments, and argument classes.
 6. Lambda agreement: `infer_expr_type_as_written` returns `ResolvedType`; `ResolvedType::bound_argument` walks declared and written heads in parallel and replaces the text substitution in `type_parameter_bound_by_arguments`.
 7. Two star imports of one name stay unhandled: that is a compile error in Kotlin.
 

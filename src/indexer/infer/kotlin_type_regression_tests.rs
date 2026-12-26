@@ -1129,3 +1129,103 @@ fn if_of_two_type_parameters_named_alike_is_unknown() {
     );
     assert_eq!(fixture.local_type("item", 1), None);
 }
+
+/// Two `fetch` overloads with different returns, and a caller with its own
+/// `fetch`.
+const OVERLOADED_REPOSITORY: &str = "package app\n\
+    class Request(val id: String)\n\
+    class Legacy(val id: String)\n\
+    class Page(val page: Int)\n\
+    class Response(val pagination: Page?)\n\
+    interface Repository {\n\
+    \x20   fun fetch(type: String, request: Request): Response\n\
+    \x20   fun fetch(filter: Legacy): List<Response>\n\
+    }\n\
+    class Load<T>(val page: Int)\n";
+
+fn overloaded_repository_caller(call: &str) -> Fixture {
+    Fixture::beside(
+        &[("/app/Repository.kt", OVERLOADED_REPOSITORY)],
+        &format!(
+            "package app\n\
+             class Paging(private val repository: Repository) {{\n\
+             \x20   fun fetch(): Load<String> = TODO()\n\
+             \x20   fun read() {{\n\
+             \x20       val response = {call}\n\
+             \x20       response\n\
+             \x20       {call}.let {{ it }}\n\
+             \x20   }}\n\
+             }}\n"
+        ),
+    )
+}
+
+/// An overload the lookup cannot choose is unknown; the by-name fallback
+/// would find the caller's own `fetch`.
+#[test]
+fn an_ambiguous_member_overload_never_takes_a_same_name_function_of_another_class() {
+    for call in [
+        "repository.fetch(type = \"a\", request = Request(\"x\"))",
+        "repository.fetch(unknownValue)",
+    ] {
+        let fixture = overloaded_repository_caller(call);
+        assert_ne!(
+            fixture.local_class("response", 1),
+            class("app", "Load"),
+            "{call}"
+        );
+        assert_ne!(
+            fixture.expression_class("it", 0),
+            class("app", "Load"),
+            "{call}"
+        );
+    }
+}
+
+#[test]
+fn member_overload_return_follows_named_arguments() {
+    let call = "repository.fetch(type = \"a\", request = Request(\"x\"))";
+    let fixture = overloaded_repository_caller(call);
+    assert_eq!(fixture.local_class("response", 1), class("app", "Response"));
+    assert_eq!(fixture.expression_class("it", 0), class("app", "Response"));
+}
+
+const OVERLOADED_MAPPERS: &str = "package app\n\
+    abstract class Mapper<From, To> {\n\
+    \x20   abstract fun map(data: From): To\n\
+    \x20   fun map(list: List<From>): List<To> = TODO()\n\
+    }\n\
+    abstract class InputMapper<From, To, Input> {\n\
+    \x20   abstract fun map(data: From, input: (Input) -> Unit): To\n\
+    \x20   fun map(list: List<From>, input: (Input) -> Unit): List<To> = TODO()\n\
+    }\n\
+    class Result(val title: String)\n";
+
+#[test]
+fn member_overload_return_follows_argument_class() {
+    let fixture = Fixture::beside(
+        &[("/app/Mappers.kt", OVERLOADED_MAPPERS)],
+        "package app\n\
+         class Use(private val mapper: Mapper<String, Result>) {\n\
+         \x20   fun read() { val mapped = mapper.map(\"x\"); mapped }\n\
+         \x20   fun title(): String = mapper.map(\"x\").title\n\
+         }\n",
+    );
+    assert_eq!(fixture.local_class("mapped", 1), class("app", "Result"));
+    assert_eq!(
+        fixture.class_of_first(crate::queries::KIND_NAV_EXPR),
+        class("app", "Result")
+    );
+}
+
+#[test]
+fn member_overload_with_a_trailing_lambda_follows_argument_class() {
+    let fixture = Fixture::beside(
+        &[("/app/Mappers.kt", OVERLOADED_MAPPERS)],
+        "package app\n\
+         class Use(private val mapper: InputMapper<String, Result, Int>) {\n\
+         \x20   fun read() { val mapped = mapper.map(\"x\") { }; mapped }\n\
+         }\n",
+    );
+    assert_eq!(fixture.local_class("mapped", 1), class("app", "Result"));
+}

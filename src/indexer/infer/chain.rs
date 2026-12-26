@@ -11,7 +11,7 @@ use crate::queries::{
 };
 use crate::StrExt;
 
-use super::deps::InferDeps;
+use super::deps::{InferDeps, MemberReturn};
 use super::lambda::{
     GENERIC_FACTORY_FNS, LAMBDA_RESULT_FNS, NUMERIC_CONVERSION_FNS, SCOPE_FUNCTIONS,
 };
@@ -170,12 +170,15 @@ pub(super) fn forward_resolve_segments(
                 }
                 last_suffix_resolved = false;
                 if let Some(ref cur) = current_type {
-                    if let Some((resolved, declaring_uri)) =
-                        resolve_member_type_on(cur, name, deps, &current_uri)
-                    {
+                    let member = resolve_member_type_on(cur, name, deps, &current_uri);
+                    if let MemberReturn::Declared((resolved, declaring_uri)) = member {
                         current_type = Some(resolved);
                         current_uri = declaring_uri;
                         last_suffix_resolved = true;
+                    } else if matches!(member, MemberReturn::Ambiguous) {
+                        // Undecided overloads: a by-name lookup below would
+                        // find another class's function of that name.
+                        return None;
                     } else if SCOPE_FUNCTIONS.contains(&name.as_str()) {
                         // Scope function: receiver type flows through.
                     } else if strictness == SuffixStrictness::Fail {
@@ -198,12 +201,14 @@ pub(super) fn forward_resolve_segments(
                         continue;
                     }
                     if let Some(ref cur) = current_type {
-                        if let Some((resolved, declaring_uri)) =
-                            resolve_member_type_on(cur, name, deps, &current_uri)
-                        {
-                            current_type = Some(resolved);
-                            current_uri = declaring_uri;
-                            continue;
+                        match resolve_member_type_on(cur, name, deps, &current_uri) {
+                            MemberReturn::Declared((resolved, declaring_uri)) => {
+                                current_type = Some(resolved);
+                                current_uri = declaring_uri;
+                                continue;
+                            }
+                            MemberReturn::Ambiguous => return None,
+                            MemberReturn::NotDeclared => {}
                         }
                     }
                     if let Some(ret_ty) = deps.find_fun_return_type(name, uri) {
@@ -451,10 +456,14 @@ pub(super) fn resolve_member_type_on(
     member: &str,
     deps: &impl InferDeps,
     uri: &Url,
-) -> Option<(String, Url)> {
-    let class_name = receiver_class_name(current_type)?;
-    resolve_field_type_on(&class_name, current_type, member, deps, uri)
-        .or_else(|| resolve_method_return_type_on(&class_name, current_type, member, deps, uri))
+) -> MemberReturn<(String, Url)> {
+    let Some(class_name) = receiver_class_name(current_type) else {
+        return MemberReturn::NotDeclared;
+    };
+    let field = resolve_field_type_on(&class_name, current_type, member, deps, uri);
+    MemberReturn::from_lookup(field).or_if_not_declared(|| {
+        resolve_method_return_type_on(&class_name, current_type, member, deps, uri)
+    })
 }
 
 /// The receiver's own type name, capitalised if the inferred string was a
@@ -566,20 +575,26 @@ pub(super) fn resolve_method_return_type_on(
     member: &str,
     deps: &impl InferDeps,
     uri: &Url,
-) -> Option<(String, Url)> {
+) -> MemberReturn<(String, Url)> {
     let (return_type, declared_in) =
-        deps.find_method_return_type_with_origin_for_type(lookup_name, member, uri)?;
-    let (substituted, spelled_in) = substitute_receiver_type_arguments(
+        match deps.find_method_return_type_with_origin_for_type(lookup_name, member, uri) {
+            MemberReturn::Declared(declared) => declared,
+            MemberReturn::Ambiguous => return MemberReturn::Ambiguous,
+            MemberReturn::NotDeclared => return MemberReturn::NotDeclared,
+        };
+    let substituted = substitute_receiver_type_arguments(
         &return_type,
         lookup_name,
         &declared_in,
         current_type,
         deps,
-    )?;
-    match spelled_in {
-        SpelledIn::MemberDeclaration => Some((substituted, declared_in)),
-        SpelledIn::ReceiverTypeArguments => Some((substituted, uri.clone())),
-    }
+    );
+    // A return the receiver's arguments cannot substitute reads as no member,
+    // as it did before overloads were told apart.
+    MemberReturn::from_lookup(substituted).map(|(substituted, spelled_in)| match spelled_in {
+        SpelledIn::MemberDeclaration => (substituted, declared_in),
+        SpelledIn::ReceiverTypeArguments => (substituted, uri.clone()),
+    })
 }
 
 /// Walk up from a node to find the enclosing class/object declaration name.
@@ -1035,12 +1050,16 @@ fn receiver_based_method<D: InferDeps>(ctx: &CallCtx<'_, D>) -> StrategyVerdict 
     if effective_type.is_empty() {
         return StrategyVerdict::NotApplicable;
     }
-    let Some((raw_return, return_origin)) = ctx.deps.find_method_return_type_with_origin_for_type(
+    let (raw_return, return_origin) = match ctx.deps.find_method_return_type_with_origin_for_type(
         &effective_type,
         ctx.fn_name,
         ctx.uri,
-    ) else {
-        return StrategyVerdict::NotApplicable;
+    ) {
+        MemberReturn::Declared(declared) => declared,
+        // Undecided overloads are no type: a by-name strategy would find some
+        // other class's function of that name.
+        MemberReturn::Ambiguous => return StrategyVerdict::Terminal(None),
+        MemberReturn::NotDeclared => return StrategyVerdict::NotApplicable,
     };
     StrategyVerdict::Terminal(Some(StrategyOutcome::ReceiverDerived {
         raw_return,

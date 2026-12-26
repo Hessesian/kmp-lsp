@@ -71,6 +71,52 @@ pub(crate) struct ReceiverCall<'receiver> {
 /// `Flow<T>.collect(action: suspend (T) -> Unit)` (extension): both take
 /// exactly one argument, so an arity-only match can't tell them apart, but
 /// only one of them accepts a trailing lambda.
+/// What a member lookup on a class found. Overloads the lookup cannot choose
+/// between are no type (I5), and never a reason to look the name up on some
+/// other class.
+#[derive(Debug, Clone)]
+pub(crate) enum MemberReturn<T> {
+    /// One declaration, or overloads that agree on their return.
+    Declared(T),
+    /// Overloads with different returns that the call does not choose between.
+    Ambiguous,
+    /// The class declares no member of that name.
+    NotDeclared,
+}
+
+impl<T> MemberReturn<T> {
+    pub(crate) fn declared(self) -> Option<T> {
+        match self {
+            MemberReturn::Declared(declared) => Some(declared),
+            MemberReturn::Ambiguous | MemberReturn::NotDeclared => None,
+        }
+    }
+
+    pub(crate) fn map<U>(self, transform: impl FnOnce(T) -> U) -> MemberReturn<U> {
+        match self {
+            MemberReturn::Declared(declared) => MemberReturn::Declared(transform(declared)),
+            MemberReturn::Ambiguous => MemberReturn::Ambiguous,
+            MemberReturn::NotDeclared => MemberReturn::NotDeclared,
+        }
+    }
+
+    /// `Option`'s `or_else`: `fallback` answers only where nothing is declared.
+    pub(crate) fn or_if_not_declared(
+        self,
+        fallback: impl FnOnce() -> MemberReturn<T>,
+    ) -> MemberReturn<T> {
+        match self {
+            MemberReturn::NotDeclared => fallback(),
+            found => found,
+        }
+    }
+
+    /// A lookup that answers `Option`: `None` is nothing declared.
+    pub(crate) fn from_lookup(found: Option<T>) -> MemberReturn<T> {
+        found.map_or(MemberReturn::NotDeclared, MemberReturn::Declared)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct CallShape {
     pub(crate) arg_count: usize,
@@ -315,9 +361,11 @@ pub(crate) trait InferDeps {
         class_name: &str,
         method_name: &str,
         uri: &Url,
-    ) -> Option<(String, Url)> {
-        self.find_method_return_type_for_type(class_name, method_name, uri)
-            .map(|type_name| (type_name, uri.clone()))
+    ) -> MemberReturn<(String, Url)> {
+        MemberReturn::from_lookup(
+            self.find_method_return_type_for_type(class_name, method_name, uri)
+                .map(|type_name| (type_name, uri.clone())),
+        )
     }
 
     /// Return the raw parameter text for a method declared inside `class_name`,

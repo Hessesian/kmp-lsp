@@ -1,5 +1,6 @@
 use tower_lsp::lsp_types::{Location, Position, SymbolKind, Url};
 
+use crate::indexer::infer::deps::MemberReturn;
 use crate::indexer::{infer_local_type_at, BindingType, Indexer, InferDeps};
 use crate::node_ext::NodeExt;
 use crate::types::{FileData, SymbolEntry};
@@ -1691,6 +1692,7 @@ pub(crate) fn find_method_return_type(
     from_uri: Option<&Url>,
 ) -> Option<String> {
     find_method_return_type_declared(indexer, type_name, method_name, from_uri)
+        .declared()
         .map(|declared| declared.type_name)
 }
 
@@ -1700,7 +1702,7 @@ pub(crate) fn find_method_return_type_declared(
     type_name: &str,
     method_name: &str,
     from_uri: Option<&Url>,
-) -> Option<DeclaredReturn> {
+) -> MemberReturn<DeclaredReturn> {
     find_method_return_type_declared_scoped(indexer, type_name, method_name, from_uri, from_uri)
 }
 
@@ -1713,33 +1715,52 @@ fn find_method_return_type_declared_scoped(
     method_name: &str,
     class_scope: Option<&Url>,
     from_uri: Option<&Url>,
-) -> Option<DeclaredReturn> {
+) -> MemberReturn<DeclaredReturn> {
     let type_base = type_name.last_segment();
 
     // Extension functions take precedence over member functions.
     if let Some(declared) =
         find_extension_fn_return_type_declared(indexer, type_base, method_name, from_uri)
     {
-        return Some(declared);
+        return MemberReturn::Declared(declared);
     }
 
     // Then member functions of the `type_base` that `class_scope` names: dozens
     // of features each declare their own same-named `TextsInteractor`.
     let classes = reachable_workspace_class_candidates(indexer, type_base, class_scope);
-    classes.iter().find_map(|location| {
-        let file_data = indexer.files.get(location.uri.as_str())?;
-        let mut overloads = file_data
-            .symbols
-            .iter()
-            .filter(|symbol| is_member_function(symbol, method_name, type_base))
-            .filter_map(|symbol| {
-                member_declared_return(indexer, &file_data, &location.uri, symbol)
-            });
-        let first = overloads.next()?;
-        // Overloads that disagree have no one return without the arguments' types.
-        let overloads_agree = overloads.all(|other| other.type_name == first.type_name);
-        overloads_agree.then_some(first)
-    })
+    // The first class that declares the member decides, even when its
+    // overloads leave the return open.
+    classes
+        .iter()
+        .map(|location| member_return_in_class(indexer, location, type_base, method_name))
+        .find(|found| !matches!(found, MemberReturn::NotDeclared))
+        .unwrap_or(MemberReturn::NotDeclared)
+}
+
+/// The return the `method_name` overloads of the class at `location` agree on.
+fn member_return_in_class(
+    indexer: &Indexer,
+    location: &Location,
+    type_base: &str,
+    method_name: &str,
+) -> MemberReturn<DeclaredReturn> {
+    let Some(file_data) = indexer.files.get(location.uri.as_str()) else {
+        return MemberReturn::NotDeclared;
+    };
+    let mut overloads = file_data
+        .symbols
+        .iter()
+        .filter(|symbol| is_member_function(symbol, method_name, type_base))
+        .filter_map(|symbol| member_declared_return(indexer, &file_data, &location.uri, symbol));
+    let Some(first) = overloads.next() else {
+        return MemberReturn::NotDeclared;
+    };
+    let overloads_agree = overloads.all(|other| other.type_name == first.type_name);
+    if overloads_agree {
+        MemberReturn::Declared(first)
+    } else {
+        MemberReturn::Ambiguous
+    }
 }
 
 fn is_member_function(symbol: &SymbolEntry, method_name: &str, type_base: &str) -> bool {
@@ -2209,7 +2230,7 @@ pub(crate) fn find_method_return_type_via_supertypes_declared(
     class_name: &str,
     method_name: &str,
     from_uri: Option<&Url>,
-) -> Option<DeclaredReturn> {
+) -> MemberReturn<DeclaredReturn> {
     // Strip generics AND any qualifying package prefix — `class_base` is
     // matched against bare symbol names below.
     let class_base = class_name.dotted_ident_prefix().last_segment().to_owned();
@@ -2217,7 +2238,7 @@ pub(crate) fn find_method_return_type_via_supertypes_declared(
     reachable_class_candidates(indexer, &class_base, from_uri)
         .into_iter()
         .take(crate::indexer::MAX_BY_NAME_DEFS)
-        .find_map(|loc| {
+        .map(|loc| {
             find_method_return_type_via_class_hierarchy(
                 indexer,
                 &class_base,
@@ -2226,6 +2247,8 @@ pub(crate) fn find_method_return_type_via_supertypes_declared(
                 from_uri,
             )
         })
+        .find(|found| !matches!(found, MemberReturn::NotDeclared))
+        .unwrap_or(MemberReturn::NotDeclared)
 }
 
 /// Walk every ancestor of `class_base` (declared at `class_uri`) via
@@ -2248,14 +2271,14 @@ fn find_method_return_type_via_class_hierarchy(
     class_uri: &str,
     method_name: &str,
     from_uri: Option<&Url>,
-) -> Option<DeclaredReturn> {
+) -> MemberReturn<DeclaredReturn> {
     use crate::types::CallerContext;
 
     let caller = CallerContext {
         uri: from_uri.map(Url::as_str),
         cursor_line: None,
     };
-    let hits: Vec<(String, DeclaredReturn)> = walk_hierarchy(
+    let hits: Vec<(String, MemberReturn<DeclaredReturn>)> = walk_hierarchy(
         indexer,
         class_base,
         class_uri,
@@ -2265,19 +2288,24 @@ fn find_method_return_type_via_class_hierarchy(
         |indexer, super_name, super_uri, _caller| {
             let ancestor_scope = Url::parse(super_uri).ok();
             let class_scope = ancestor_scope.as_ref().or(from_uri);
-            find_method_return_type_declared_scoped(
+            match find_method_return_type_declared_scoped(
                 indexer,
                 super_name,
                 method_name,
                 class_scope,
                 from_uri,
-            )
-            .map(|declared| (super_name.to_owned(), declared))
-            .into_iter()
-            .collect()
+            ) {
+                MemberReturn::NotDeclared => Vec::new(),
+                found => vec![(super_name.to_owned(), found)],
+            }
         },
     );
-    let (super_name, declared) = hits.into_iter().next()?;
+    let Some((super_name, found)) = hits.into_iter().next() else {
+        return MemberReturn::NotDeclared;
+    };
+    let MemberReturn::Declared(declared) = found else {
+        return found;
+    };
     let substituted = substitute_direct_supertype_args(
         indexer,
         class_uri,
@@ -2286,9 +2314,9 @@ fn find_method_return_type_via_class_hierarchy(
         &declared.type_name,
     );
     if substituted == declared.type_name {
-        return Some(declared);
+        return MemberReturn::Declared(declared);
     }
-    Some(DeclaredReturn {
+    MemberReturn::Declared(DeclaredReturn {
         type_name: substituted,
         declared_in: Url::parse(class_uri).ok(),
         nullability: ReturnNullability::Unknown,

@@ -7,8 +7,8 @@ use tower_lsp::lsp_types::{SymbolKind, Url};
 
 use super::{infer_variable_type_from_cst, infer_variable_type_raw};
 use crate::indexer::infer::deps::{
-    CallShape, CallableInfo, ExtensionCallable, InferDeps, MemberTypeParameters, OuterScopedParams,
-    ReceiverCall,
+    CallShape, CallableInfo, ExtensionCallable, InferDeps, MemberReturn, MemberTypeParameters,
+    OuterScopedParams, ReceiverCall,
 };
 use crate::indexer::infer::sig::{collect_signature, find_fun_params_text_fast};
 use crate::indexer::{Indexer, MAX_BY_NAME_DEFS};
@@ -63,6 +63,7 @@ impl InferDeps for Indexer {
             method_name,
             Some(uri),
         )
+        .declared()
         .map_or(crate::detail_text::ReturnNullability::Unknown, |declared| {
             declared.nullability
         })
@@ -148,9 +149,9 @@ impl InferDeps for Indexer {
         class_name: &str,
         method_name: &str,
         uri: &Url,
-    ) -> Option<(String, Url)> {
+    ) -> MemberReturn<(String, Url)> {
         if let Some(type_name) = synthetic_enum_method(self, class_name, method_name) {
-            return Some((type_name, uri.clone()));
+            return MemberReturn::Declared((type_name, uri.clone()));
         }
         // Member fns, extension fns, and supertype inheritance in one pass —
         // the catalogue composite. The calling file's uri is load-bearing for
@@ -158,14 +159,16 @@ impl InferDeps for Indexer {
         // materialization of jar extension sets (a `None` here left
         // `Modifier.fillMaxSize()`-style receivers unresolvable until some
         // other feature happened to promote the same symbols).
-        let declared = crate::resolver::Resolver::method_return_type_declared(
+        crate::resolver::Resolver::method_return_type_declared(
             self,
             class_name,
             method_name,
             Some(uri),
-        )?;
-        let declared_in = declared.declared_in.unwrap_or_else(|| uri.clone());
-        Some((declared.type_name, declared_in))
+        )
+        .map(|declared| {
+            let declared_in = declared.declared_in.unwrap_or_else(|| uri.clone());
+            (declared.type_name, declared_in)
+        })
     }
     fn find_method_return_type_for_type(
         &self,
@@ -174,6 +177,7 @@ impl InferDeps for Indexer {
         uri: &Url,
     ) -> Option<String> {
         self.find_method_return_type_with_origin_for_type(class_name, method_name, uri)
+            .declared()
             .map(|(type_name, _)| type_name)
     }
     fn find_method_params_text(
