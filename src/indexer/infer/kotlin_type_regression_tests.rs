@@ -7,7 +7,7 @@ use crate::indexer::infer::deps::InferDeps as _;
 use crate::indexer::infer::CstQuery;
 use crate::indexer::live_tree::{parse_live, LiveDoc};
 use crate::indexer::Indexer;
-use crate::kotlin_type::ClassIdentity;
+use crate::kotlin_type::{ClassIdentity, ResolvedType, TypeHead};
 
 struct Fixture {
     document: LiveDoc,
@@ -644,15 +644,14 @@ fn local_of_a_literal_keeps_its_builtin_identity_beside_a_user_class() {
     assert_eq!(fixture.local_type("item", 1).as_deref(), Some("String"));
 }
 
-/// Copilot #362: an arithmetic result on a user class is resolved in the file,
-/// not assumed to be the kotlin built-in.
+/// Copilot #362: `+` on a user class has the type its `plus` declares.
 #[test]
-fn user_string_plus_agrees_with_the_user_string() {
+fn user_string_plus_has_the_declared_plus_return() {
     let fixture = Fixture::beside(
         &[("/app/String.kt", "package app\nclass String { operator fun plus(other: String): String = this }\n")],
         "package app\nfun use(flag: Boolean, left: String, right: String) { val item = if (flag) left + right else left; item }\n",
     );
-    assert_eq!(fixture.local_type("item", 1).as_deref(), Some("String"));
+    assert_eq!(fixture.local_class("item", 1), class("app", "String"));
 }
 
 /// Copilot #362: arithmetic on literals keeps the built-in identity beside a
@@ -677,4 +676,400 @@ fn long_literal_addition_chain_is_inferred_quickly() {
     let fixture = Fixture::beside(&[], &source);
     assert_eq!(fixture.local_type("total", 1).as_deref(), Some("Int"));
     assert!(started.elapsed() < std::time::Duration::from_secs(3));
+}
+
+impl Fixture {
+    /// The class `resolved` names, each part looked up where it was written.
+    fn class_named_by(&self, resolved: &ResolvedType) -> Option<ClassIdentity> {
+        let identified =
+            resolved.identified(&|written, scope| self.indexer.class_identity(written, scope));
+        match identified.head() {
+            TypeHead::Class { identity, .. } => Some((**identity).clone()),
+            _ => None,
+        }
+    }
+
+    fn local_class(&self, name: &str, occurrence: usize) -> Option<ClassIdentity> {
+        let identifier = self.identifier(name, occurrence);
+        match crate::indexer::infer_local_type_at(
+            name,
+            identifier,
+            &self.document.bytes,
+            &self.indexer,
+            &self.uri,
+        ) {
+            crate::indexer::BindingType::Typed(resolved) => self.class_named_by(&resolved),
+            crate::indexer::BindingType::LocalUnknown | crate::indexer::BindingType::NotLocal => {
+                None
+            }
+        }
+    }
+
+    fn expression_class(&self, name: &str, occurrence: usize) -> Option<ClassIdentity> {
+        let query = CstQuery::new(
+            self.identifier(name, occurrence),
+            &self.document,
+            &self.indexer,
+            &self.uri,
+        );
+        self.class_named_by(&query.expr_type().resolved()?)
+    }
+
+    fn class_of_first(&self, kind: &str) -> Option<ClassIdentity> {
+        let node = crate::indexer::walk::descendants(self.document.tree.root_node())
+            .find(|node| node.kind() == kind)
+            .expect("node of kind");
+        let query = CstQuery::new(node, &self.document, &self.indexer, &self.uri);
+        self.class_named_by(&query.expr_type().resolved()?)
+    }
+}
+
+fn class(package: &str, path: &str) -> Option<ClassIdentity> {
+    Some(ClassIdentity::new(package, path))
+}
+
+/// The user classes every built-in operand row is checked beside, and the
+/// import that brings them into the caller.
+const DECOY_PLACEMENTS: &[(&str, &str, &str)] = &[
+    (
+        "/app/Types.kt",
+        "package app\nclass String\nclass Int\nclass Boolean\nclass Char\nclass IntRange\n",
+        "",
+    ),
+    (
+        "/decoy/Types.kt",
+        "package decoy\nclass String\nclass Int\nclass Boolean\nclass Char\nclass IntRange\n",
+        "import decoy.String\nimport decoy.Int\nimport decoy.Boolean\nimport decoy.Char\nimport decoy.IntRange\n",
+    ),
+];
+
+/// I2: an operator on operands whose identity is a Kotlin built-in has the
+/// built-in result, however the operand got its type.
+#[test]
+fn builtin_operands_keep_builtin_identity_beside_user_classes() {
+    let cases: &[(&str, Option<ClassIdentity>)] = &[
+        ("1 + 2", class("kotlin", "Int")),
+        ("number + 1", class("kotlin", "Int")),
+        ("local - 1", class("kotlin", "Int")),
+        ("holder.count * 2", class("kotlin", "Int")),
+        ("count() / 2", class("kotlin", "Int")),
+        ("number..10", class("kotlin.ranges", "IntRange")),
+        ("!flag", class("kotlin", "Boolean")),
+        ("number < 2", class("kotlin", "Boolean")),
+        ("text + number", class("kotlin", "String")),
+        ("holder.text + 1", class("kotlin", "String")),
+        ("'a' - 'b'", class("kotlin", "Int")),
+        ("'a' + 1", class("kotlin", "Char")),
+        ("user + 1", None),
+    ];
+    for (path, decoys, imports) in DECOY_PLACEMENTS {
+        for (expression, expected) in cases {
+            let caller = format!(
+                "package app\n{imports}\
+                 class Holder {{ val count: kotlin.Int = 0\n val text: kotlin.String = \"\" }}\n\
+                 fun count(): kotlin.Int = 0\n\
+                 fun use(holder: Holder, flag: kotlin.Boolean, number: kotlin.Int, text: kotlin.String, user: Int) {{\n\
+                 \x20   val local = 1\n\
+                 \x20   val result = {expression}\n\
+                 \x20   result\n\
+                 }}\n"
+            );
+            let fixture = Fixture::beside(&[(path, decoys)], &caller);
+            assert_eq!(
+                &fixture.local_class("result", 1),
+                expected,
+                "{expression} beside {path}"
+            );
+        }
+    }
+}
+
+const USER_OPERATORS: &str = "package app\n\
+    class String { operator fun plus(other: String): String = this }\n\
+    class Text { operator fun plus(other: kotlin.Int): kotlin.Int = 0 }\n\
+    class Int { operator fun rangeTo(other: Int): Span = Span() }\n\
+    class Span\n\
+    class Flag { operator fun not(): Other = Other() }\n\
+    class Other\n\
+    class Money {\n\
+    \x20   operator fun plus(other: kotlin.Int): Money = this\n\
+    \x20   operator fun plus(other: Money): Other = Other()\n\
+    }\n";
+
+/// I2: an operator on a user class has the type its operator declares.
+#[test]
+fn user_operators_have_their_declared_return() {
+    let cases: &[(&str, Option<ClassIdentity>)] = &[
+        ("left + right", class("app", "String")),
+        ("words + 1", class("kotlin", "Int")),
+        ("low..high", class("app", "Span")),
+        ("!flag", class("app", "Other")),
+        ("money + 1", None),
+        ("maybe + 1", None),
+    ];
+    for (expression, expected) in cases {
+        let caller = format!(
+            "package app\n\
+             fun use(left: String, right: String, words: Text, low: Int, high: Int, flag: Flag, money: Money, maybe: Money?) {{\n\
+             \x20   val result = {expression}\n\
+             \x20   result\n\
+             }}\n"
+        );
+        let fixture = Fixture::beside(&[("/app/Ops.kt", USER_OPERATORS)], &caller);
+        assert_eq!(&fixture.local_class("result", 1), expected, "{expression}");
+    }
+}
+
+/// I5: one nullable side makes the `if` nullable.
+#[test]
+fn if_with_one_nullable_side_is_nullable() {
+    let fixture = Fixture::new(
+        "class Apple\n\
+         fun use(flag: Boolean, left: Apple, right: Apple?) { val item = if (flag) left else right; item }\n",
+    );
+    assert_eq!(fixture.local_type("item", 1).as_deref(), Some("Apple?"));
+}
+
+/// I3: a type argument keeps the class it was written as.
+#[test]
+fn element_of_a_list_of_user_strings_is_the_user_string() {
+    let fixture = Fixture::beside(
+        &[("/app/String.kt", "package app\nclass String\n")],
+        "package app\nfun use(items: List<String>) { for (item in items) { item } }\n",
+    );
+    assert_eq!(fixture.local_class("item", 1), class("app", "String"));
+}
+
+/// I3: iterating a map gives the built-in `Map.Entry`, beside a user `Map`.
+#[test]
+fn map_entry_from_a_for_loop_is_the_builtin_entry() {
+    let fixture = Fixture::new(
+        "package app\nclass Map\n\
+         fun use(items: kotlin.collections.Map<kotlin.String, kotlin.Int>) { for (entry in items) { entry } }\n",
+    );
+    assert_eq!(
+        fixture.local_class("entry", 1),
+        class("kotlin.collections", "Map.Entry")
+    );
+}
+
+/// I3: a range's element is the built-in scalar, beside a user `Int`.
+#[test]
+fn range_element_is_the_builtin_int_beside_a_user_int() {
+    let fixture =
+        Fixture::new("package app\nclass Int\nfun use() { for (index in 1..3) { index } }\n");
+    assert_eq!(fixture.local_class("index", 1), class("kotlin", "Int"));
+}
+
+/// Lambda agreement: a literal binds `T` to the built-in, not to the caller's
+/// same-named class.
+#[test]
+fn generic_binding_from_a_literal_is_not_the_user_string() {
+    let fixture = Fixture::new(
+        "package app\nclass String\n\
+         fun <T> take(value: T, block: (T) -> Unit) {}\n\
+         fun use() { take(\"x\") { it } }\n",
+    );
+    assert_ne!(fixture.expression_class("it", 0), class("app", "String"));
+}
+
+/// Lambda agreement: `T` bound from a library's `Box<Apple>` is the
+/// library's `Apple`, or unknown; never the caller's own `Apple`.
+#[test]
+fn generic_binding_through_a_library_box_is_not_the_callers_class() {
+    let library = "package lib\nclass Apple\nclass Box<T>\n\
+        fun makeBox(): Box<Apple> = TODO()\n\
+        fun <T> open(box: Box<T>, block: (T) -> Unit) {}\n";
+    for body in [
+        "open(makeBox()) { it }",
+        "val box = makeBox(); open(box) { it }",
+    ] {
+        let caller = format!(
+            "package app\nimport lib.Box\nimport lib.makeBox\nimport lib.open\nclass Apple\n\
+             fun use() {{ {body} }}\n"
+        );
+        let fixture = Fixture::beside(&[("/lib/Box.kt", library)], &caller);
+        assert_ne!(
+            fixture.expression_class("it", 0),
+            class("app", "Apple"),
+            "{body}"
+        );
+    }
+}
+
+const INHERITED_ITEM: &[(&str, &str)] = &[
+    (
+        "/lib/Base.kt",
+        "package lib\nclass Item\nopen class Base { fun item(): Item? = null }\n",
+    ),
+    (
+        "/b/Sub.kt",
+        "package b\nimport lib.Base\nclass Item\nclass Sub : Base()\n",
+    ),
+];
+
+/// I4: an inherited method's return is read where the method was written.
+#[test]
+fn inherited_method_return_keeps_its_declaring_package() {
+    let fixture = Fixture::beside(
+        INHERITED_ITEM,
+        "package app\nimport b.Sub\nfun use(sub: Sub, fallback: lib.Item) { val item = sub.item() ?: fallback; item }\n",
+    );
+    assert_eq!(
+        fixture.class_of_first(crate::queries::KIND_NAV_EXPR),
+        class("lib", "Item")
+    );
+    assert_eq!(fixture.local_class("item", 1), class("lib", "Item"));
+}
+
+/// I5: the same spelling in another package is another class.
+#[test]
+fn inherited_method_return_beside_a_same_named_class_is_unknown() {
+    let fixture = Fixture::beside(
+        INHERITED_ITEM,
+        "package app\nimport b.Sub\nfun use(sub: Sub, fallback: b.Item) { val item = sub.item() ?: fallback; item }\n",
+    );
+    assert_eq!(fixture.local_type("item", 1), None);
+}
+
+/// Two type parameters spelled `T` are two types.
+#[test]
+fn two_type_parameters_named_alike_do_not_bind_a_lambda() {
+    let fixture = Fixture::new(
+        "fun <T> pair(x: T, y: T, f: (T) -> Unit) {}\n\
+         fun <T> outer(a: T) { fun <T> inner(b: T) { pair(a, b) { it } } }\n",
+    );
+    assert_eq!(fixture.expression_type("it", 0), None);
+}
+
+/// I6: a written built-in and its bare name are one class, in its Kotlin package.
+#[test]
+fn builtin_names_resolve_to_their_kotlin_package() {
+    let indexer = Indexer::new();
+    let plain = file_url("/none/Use.kt");
+    for (name, package) in [
+        ("Exception", "kotlin"),
+        ("IllegalStateException", "kotlin"),
+        ("StringBuilder", "kotlin.text"),
+        ("ArrayList", "kotlin.collections"),
+        ("HashMap", "kotlin.collections"),
+        ("HashSet", "kotlin.collections"),
+        ("LinkedHashMap", "kotlin.collections"),
+        ("LinkedHashSet", "kotlin.collections"),
+        ("Map.Entry", "kotlin.collections"),
+        ("UInt", "kotlin"),
+        ("ULong", "kotlin"),
+        ("Function", "kotlin"),
+        ("Annotation", "kotlin"),
+        ("IntRange", "kotlin.ranges"),
+    ] {
+        let expected = class(package, name);
+        assert_eq!(indexer.class_identity(name, &plain), expected, "{name}");
+        let written = format!("{package}.{name}");
+        assert_eq!(
+            indexer.class_identity(&written, &plain),
+            expected,
+            "{written}"
+        );
+    }
+}
+
+/// Infers every non-local name as `type_text`, sees only Kotlin built-ins,
+/// and fails once it has been asked more than a linear walk would ask.
+struct CountingDeps {
+    type_text: &'static str,
+    calls: std::cell::Cell<usize>,
+}
+
+/// A few calls per term of a 24-term chain; a quadratic walk asks over 300.
+const CALL_BUDGET: usize = 24 * 5;
+
+impl CountingDeps {
+    fn count(&self) {
+        let calls = self.calls.get() + 1;
+        self.calls.set(calls);
+        assert!(calls <= CALL_BUDGET, "inference visits are not linear");
+    }
+}
+
+impl crate::indexer::infer::deps::InferDeps for CountingDeps {
+    fn find_fun_params_text(&self, _fn_name: &str, _uri: &Url) -> Option<String> {
+        self.count();
+        None
+    }
+
+    fn find_var_type(&self, _var_name: &str, _uri: &Url) -> Option<String> {
+        self.count();
+        Some(self.type_text.to_owned())
+    }
+
+    fn class_identity(&self, written: &str, _scope: &Url) -> Option<ClassIdentity> {
+        self.count();
+        crate::resolver::class_identity::builtin_package(written)
+            .map(|package| ClassIdentity::new(package, written))
+    }
+}
+
+/// I7: every chain shape is inferred with work linear in its length.
+#[test]
+fn long_chains_are_inferred_in_linear_visits() {
+    let terms = 24;
+    let repeated = |term: &str, separator: &str| vec![term; terms].join(separator);
+    let else_if = format!("{}a", "if (c) a else ".repeat(terms));
+    let parenthesized = format!("{}a{}", "(".repeat(terms), ")".repeat(terms));
+    let elvis = format!("a ?: {}", repeated("1", " ?: "));
+    let left_nested_elvis = format!("{}a{}", "(".repeat(terms), " ?: 1)".repeat(terms));
+    let chains = [
+        (repeated("a", " + "), "Int"),
+        (repeated("a", ".."), "Int"),
+        (elvis, "Int?"),
+        (left_nested_elvis, "Int?"),
+        (else_if, "Int"),
+        (parenthesized, "Int"),
+    ];
+    for (chain, type_text) in chains {
+        let source = format!("fun use() {{ val total = {chain} }}\n");
+        let document =
+            parse_live(&source, tree_sitter_kotlin::LANGUAGE.into()).expect("kotlin parse");
+        let expression = crate::indexer::walk::descendants(document.tree.root_node())
+            .find(|node| {
+                matches!(
+                    node.kind(),
+                    crate::queries::KIND_ADDITIVE_EXPR
+                        | crate::queries::KIND_RANGE_EXPR
+                        | crate::queries::KIND_ELVIS_EXPR
+                        | crate::queries::KIND_IF_EXPR
+                        | crate::queries::KIND_PARENTHESIZED_EXPR
+                )
+            })
+            .expect("chain expression");
+        let deps = CountingDeps {
+            type_text,
+            calls: std::cell::Cell::new(0),
+        };
+        let uri = file_url("/Chain.kt");
+        super::expr_type::infer_expr_type_resolved(expression, &document.bytes, &deps, &uri);
+    }
+}
+
+/// S3: `it` is typed from text looked up in the caller.
+#[test]
+#[ignore = "S3: find_contextual_type returns text, typed in the caller's file"]
+fn lambda_element_of_a_library_list_is_the_library_class() {
+    let library = "package lib\nclass Item\nclass Repo { fun items(): List<Item> = TODO() }\n";
+    let fixture = Fixture::beside(
+        &[("/lib/Repo.kt", library)],
+        "package app\nimport lib.Repo\nclass Item\nfun use(repo: Repo) { repo.items().forEach { it } }\n",
+    );
+    assert_eq!(fixture.expression_class("it", 0), class("lib", "Item"));
+}
+
+/// S3: type parameters are not keyed by their owner.
+#[test]
+#[ignore = "S3: type parameters compare by name, not by owner"]
+fn if_of_two_type_parameters_named_alike_is_unknown() {
+    let fixture = Fixture::new(
+        "fun <T> outer(a: T) { fun <T> inner(b: T, flag: Boolean) { val item = if (flag) a else b; item } }\n",
+    );
+    assert_eq!(fixture.local_type("item", 1), None);
 }
