@@ -394,7 +394,7 @@ fn one_name_in_two_jars_is_one_class() {
 fn every_builtin_name_has_a_package() {
     for name in crate::text_utils::KOTLIN_BUILTIN_TYPES {
         assert!(
-            crate::resolver::class_identity::builtin_package(name).is_some(),
+            crate::kotlin_type::builtin_package(name).is_some(),
             "{name}"
         );
     }
@@ -1005,7 +1005,7 @@ impl crate::indexer::infer::deps::InferDeps for CountingDeps {
 
     fn class_identity(&self, written: &str, _scope: &Url) -> Option<ClassIdentity> {
         self.count();
-        crate::resolver::class_identity::builtin_package(written)
+        crate::kotlin_type::builtin_package(written)
             .map(|package| ClassIdentity::new(package, written))
     }
 }

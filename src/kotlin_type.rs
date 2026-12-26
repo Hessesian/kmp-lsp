@@ -69,6 +69,11 @@ impl ClassIdentity {
     pub(crate) fn kotlin_name(&self) -> Option<&str> {
         (self.package == "kotlin").then_some(self.path.as_str())
     }
+
+    /// `(package, dotted path)`, to match a class against known ones.
+    pub(crate) fn parts(&self) -> (&str, &str) {
+        (&self.package, &self.path)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +153,25 @@ impl FunctionType {
         }
     }
 
+    /// [`ResolvedType::collect_bindings`] over every part, receiver first.
+    fn collect_bindings(
+        &self,
+        written: &FunctionType,
+        parameter: &str,
+        bindings: &mut Vec<ResolvedType>,
+    ) -> bool {
+        let same_outline = self.parameters.len() == written.parameters.len()
+            && self.receiver.is_some() == written.receiver.is_some();
+        let mut parts = self
+            .receiver
+            .iter()
+            .zip(&written.receiver)
+            .chain(self.parameters.iter().zip(&written.parameters))
+            .chain(std::iter::once((&self.returns, &written.returns)));
+        same_outline
+            && parts.all(|(declared, part)| part.collect_bindings(declared, parameter, bindings))
+    }
+
     fn same_shape(&self, other: &FunctionType) -> TypeEquality {
         let receivers = match (&self.receiver, &other.receiver) {
             (Some(receiver), Some(theirs)) => receiver.same_part(theirs),
@@ -174,6 +198,31 @@ impl TypeArgument {
             TypeArgument::Out(value) => TypeArgument::Out(part(value)),
             TypeArgument::In(value) => TypeArgument::In(part(value)),
             TypeArgument::Star => TypeArgument::Star,
+        }
+    }
+
+    /// [`ResolvedType::collect_bindings`] through a projection; a star binds
+    /// nothing.
+    fn collect_bindings(
+        &self,
+        declared: &TypeArgument,
+        parameter: &str,
+        bindings: &mut Vec<ResolvedType>,
+    ) -> bool {
+        match (declared.projected(), self.projected()) {
+            (Some(declared), Some(written)) => {
+                written.collect_bindings(declared, parameter, bindings)
+            }
+            (None, _) | (_, None) => true,
+        }
+    }
+
+    fn projected(&self) -> Option<&ResolvedType> {
+        match self {
+            TypeArgument::Invariant(value) | TypeArgument::Out(value) | TypeArgument::In(value) => {
+                Some(value)
+            }
+            TypeArgument::Star => None,
         }
     }
 
@@ -285,15 +334,20 @@ impl ResolvedType {
     }
 
     /// A built-in a literal or an operator has, whatever the file declares
-    /// under that name.
+    /// under that name (I1). `name` must be in the built-in table.
     pub(crate) fn intrinsic(name: &str, scope: &Url) -> ResolvedType {
-        let is_range = name.ends_with("Range") || name.ends_with("Progression");
-        let package = if is_range { "kotlin.ranges" } else { "kotlin" };
+        let package = builtin_package(name);
+        debug_assert!(package.is_some(), "{name} is not a Kotlin built-in");
         Self::from_head(TypeHead::Class {
-            identity: Box::new(ClassIdentity::new(package, name)),
+            identity: Box::new(ClassIdentity::new(package.unwrap_or("kotlin"), name)),
             written: TypePath(name.to_owned()),
             scope: scope.clone(),
         })
+    }
+
+    /// This head applied to `arguments`.
+    pub(crate) fn with_arguments(self, arguments: Vec<TypeArgument>) -> ResolvedType {
+        ResolvedType { arguments, ..self }
     }
 
     pub(crate) fn unknown() -> ResolvedType {
@@ -478,14 +532,75 @@ impl ResolvedType {
             })
     }
 
-    /// The same arguments under another name, written where this type was:
-    /// a map's `Map.Entry<K, V>`. `None` without arguments.
-    pub(crate) fn with_path(&self, path: &str) -> Option<ResolvedType> {
-        let written_in = self.written_in()?;
-        (!self.arguments.is_empty()).then(|| ResolvedType {
-            arguments: self.arguments.clone(),
-            ..Self::named(path, written_in)
-        })
+    /// The type `parameter` stands for when `declared`, which mentions it, is
+    /// matched against this type: heads and arguments are walked in
+    /// parallel, and each bound part keeps the file it was written in.
+    /// `None` when a head differs (compare identified types), the parameter
+    /// meets two different types, or it does not occur.
+    pub(crate) fn bound_argument(
+        &self,
+        declared: &ResolvedType,
+        parameter: &str,
+    ) -> Option<ResolvedType> {
+        let mut bindings = Vec::new();
+        if !self.collect_bindings(declared, parameter, &mut bindings) {
+            return None;
+        }
+        let (first, others) = bindings.split_first()?;
+        let bindings_agree = others
+            .iter()
+            .all(|other| first.same_part(other) == TypeEquality::Same);
+        bindings_agree.then(|| first.clone())
+    }
+
+    /// Pushes what `parameter` meets in `declared` onto `bindings`; `false`
+    /// when this type does not have `declared`'s shape.
+    fn collect_bindings(
+        &self,
+        declared: &ResolvedType,
+        parameter: &str,
+        bindings: &mut Vec<ResolvedType>,
+    ) -> bool {
+        match &declared.head {
+            TypeHead::TypeParameter(type_parameter) => {
+                if type_parameter.name() == parameter {
+                    // `T?` met by `Apple?` binds `T` to `Apple`.
+                    let bound = if declared.is_nullable() {
+                        self.without_null()
+                    } else {
+                        self.clone()
+                    };
+                    bindings.push(bound);
+                }
+                true
+            }
+            TypeHead::Function(function) => match &self.head {
+                TypeHead::Function(theirs) => {
+                    function.collect_bindings(theirs, parameter, bindings)
+                }
+                _ => false,
+            },
+            TypeHead::Unknown => false,
+            TypeHead::Unresolved { .. } | TypeHead::Class { .. } => {
+                let declared_head = Self::from_head(declared.head.clone());
+                let same_head = declared_head.same_type(&Self::from_head(self.head.clone()))
+                    == TypeEquality::Same;
+                let binds_nothing_below = declared.arguments.is_empty();
+                let same_arity = declared.arguments.len() == self.arguments.len();
+                same_head
+                    && (binds_nothing_below
+                        || same_arity
+                            && declared.arguments.iter().zip(&self.arguments).all(
+                                |(declared_argument, argument)| {
+                                    argument.collect_bindings(
+                                        declared_argument,
+                                        parameter,
+                                        bindings,
+                                    )
+                                },
+                            ))
+            }
+        }
     }
 
     /// S1 bridge, deleted in S5: the type as text.
@@ -527,6 +642,52 @@ impl ResolvedType {
             TypeHead::Function(_) | TypeHead::Unknown => None,
         }
     }
+}
+
+/// The package of a type visible without an import.
+pub(crate) fn builtin_package(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "Collection"
+        | "Iterable"
+        | "Iterator"
+        | "List"
+        | "ListIterator"
+        | "Map"
+        | "MutableCollection"
+        | "MutableIterable"
+        | "MutableIterator"
+        | "MutableList"
+        | "MutableListIterator"
+        | "MutableMap"
+        | "MutableSet"
+        | "Set"
+        | "Map.Entry"
+        | "MutableMap.MutableEntry" => "kotlin.collections",
+        "Sequence" => "kotlin.sequences",
+        "Appendable" | "MatchResult" | "Regex" => "kotlin.text",
+        "CharProgression" | "CharRange" | "ClosedRange" | "IntProgression" | "IntRange"
+        | "LongProgression" | "LongRange" => "kotlin.ranges",
+        "AutoCloseable"
+        | "Class"
+        | "Error"
+        | "Exception"
+        | "IllegalArgumentException"
+        | "IllegalStateException"
+        | "IndexOutOfBoundsException"
+        | "NullPointerException"
+        | "Object"
+        | "RuntimeException"
+        | "Runnable"
+        | "StringBuilder"
+        | "Thread"
+        | "UnsupportedOperationException" => "java.lang",
+        "Any" | "Array" | "Boolean" | "BooleanArray" | "Byte" | "ByteArray" | "Char"
+        | "CharArray" | "CharSequence" | "Cloneable" | "Comparable" | "Comparator" | "Double"
+        | "DoubleArray" | "Enum" | "Float" | "FloatArray" | "Int" | "IntArray" | "Lazy"
+        | "Long" | "LongArray" | "Nothing" | "Number" | "Pair" | "Result" | "Short"
+        | "ShortArray" | "String" | "Throwable" | "Triple" | "Unit" => "kotlin",
+        _ => return None,
+    })
 }
 
 /// Whether the outer head of `text` is a function type. Reads a leading type

@@ -494,7 +494,8 @@ fn infer_binding_type(
                     infer_iterated_element_type(iterable, bytes, deps, uri, depth + 1)
                 }
             };
-            whole_type.and_then(|whole_type| destructured_component_type(&whole_type, component))
+            whole_type
+                .and_then(|whole_type| destructured_component_type(&whole_type, component, deps))
         }
         LocalBinding::Untyped => None,
         LocalBinding::NotLocal => return BindingType::NotLocal,
@@ -514,7 +515,7 @@ fn infer_iterated_element_type(
     depth: usize,
 ) -> Option<ResolvedType> {
     let iterable_type = infer_initializer_type(iterable, bytes, deps, uri, depth)?;
-    iterated_element_type(&iterable_type)
+    iterated_element_type(&iterable_type, deps)
 }
 
 /// The type of the `component`-th (0-based) `componentN()` of `whole_type`,
@@ -525,15 +526,13 @@ fn infer_iterated_element_type(
 fn destructured_component_type(
     whole_type: &ResolvedType,
     component: usize,
+    deps: &impl InferDeps,
 ) -> Option<ResolvedType> {
-    let holder = whole_type.bare()?.to_string();
-    let arity = match without_collections_package(&holder) {
-        "Map.Entry" | "MutableMap.MutableEntry" => 2,
-        _ => match holder.last_segment() {
-            "Pair" => 2,
-            "Triple" => 3,
-            _ => return None,
-        },
+    let holder = class_of(whole_type, deps)?;
+    let arity = match holder.parts() {
+        ("kotlin", "Pair") | ("kotlin.collections", "Map.Entry" | "MutableMap.MutableEntry") => 2,
+        ("kotlin", "Triple") => 3,
+        _ => return None,
     };
     if whole_type.arguments().len() != arity {
         return None;
@@ -541,40 +540,29 @@ fn destructured_component_type(
     whole_type.read_argument(component)
 }
 
-fn without_collections_package(type_path: &str) -> &str {
-    type_path
-        .strip_prefix("kotlin.collections.")
-        .unwrap_or(type_path)
-}
-
 /// The element a `for` loop reads from an iterable of type `iterable_type`:
 /// a range's or primitive array's scalar, a map's `Map.Entry<K, V>`, or a
 /// collection's type argument. Unknown for anything else.
-fn iterated_element_type(iterable_type: &ResolvedType) -> Option<ResolvedType> {
-    let holder = iterable_type.bare()?.to_string();
-    let scalar = match holder.last_segment() {
-        "IntRange" | "IntProgression" | "IntArray" => Some("Int"),
-        "LongRange" | "LongProgression" | "LongArray" => Some("Long"),
-        "CharRange" | "CharProgression" | "CharArray" => Some("Char"),
-        "BooleanArray" => Some("Boolean"),
-        "ByteArray" => Some("Byte"),
-        "ShortArray" => Some("Short"),
-        "FloatArray" => Some("Float"),
-        "DoubleArray" => Some("Double"),
-        _ => None,
-    };
-    if let Some(scalar) = scalar {
-        let written_in = iterable_type.written_in()?;
-        return Some(ResolvedType::named(scalar, written_in));
+fn iterated_element_type(
+    iterable_type: &ResolvedType,
+    deps: &impl InferDeps,
+) -> Option<ResolvedType> {
+    let holder = class_of(iterable_type, deps);
+    let written_in = iterable_type.written_in()?;
+    if let Some(scalar) = holder.as_ref().and_then(iterated_scalar) {
+        // I1: iterating a built-in range or array fixes the element's class.
+        return Some(ResolvedType::intrinsic(scalar, written_in));
     }
-    let is_map = matches!(
-        holder.last_segment(),
-        "Map" | "MutableMap" | "HashMap" | "LinkedHashMap" | "ImmutableMap" | "PersistentMap"
-    );
-    if is_map {
-        return iterable_type.with_path("Map.Entry");
+    if holder.as_ref().is_some_and(is_map_class) {
+        // I1, I3: a map iterates as the built-in entry of its own arguments.
+        let arguments = iterable_type.arguments().to_vec();
+        return (!arguments.is_empty())
+            .then(|| ResolvedType::intrinsic("Map.Entry", written_in).with_arguments(arguments));
     }
-    if !crate::detail_text::is_collection_constructor(&holder) {
+    // shortcut: a collection is still recognised by its spelling, not its
+    // class; upgrade when supertypes are walked by identity.
+    let holder_name = iterable_type.bare()?.to_string();
+    if !crate::detail_text::is_collection_constructor(&holder_name) {
         return None;
     }
     // The loop variable keeps the argument as written, qualification and `?`
@@ -583,6 +571,38 @@ fn iterated_element_type(iterable_type: &ResolvedType) -> Option<ResolvedType> {
     let names_a_type =
         element.function().is_some() || element.type_path().last_segment().starts_with_uppercase();
     names_a_type.then_some(element)
+}
+
+/// The scalar a built-in range or primitive array holds.
+fn iterated_scalar(holder: &ClassIdentity) -> Option<&'static str> {
+    match holder.parts() {
+        ("kotlin.ranges", "IntRange" | "IntProgression") | ("kotlin", "IntArray") => Some("Int"),
+        ("kotlin.ranges", "LongRange" | "LongProgression") | ("kotlin", "LongArray") => {
+            Some("Long")
+        }
+        ("kotlin.ranges", "CharRange" | "CharProgression") | ("kotlin", "CharArray") => {
+            Some("Char")
+        }
+        ("kotlin", "BooleanArray") => Some("Boolean"),
+        ("kotlin", "ByteArray") => Some("Byte"),
+        ("kotlin", "ShortArray") => Some("Short"),
+        ("kotlin", "FloatArray") => Some("Float"),
+        ("kotlin", "DoubleArray") => Some("Double"),
+        _ => None,
+    }
+}
+
+fn is_map_class(holder: &ClassIdentity) -> bool {
+    matches!(
+        holder.parts(),
+        (
+            "kotlin.collections",
+            "Map" | "MutableMap" | "HashMap" | "LinkedHashMap"
+        ) | (
+            "kotlinx.collections.immutable",
+            "ImmutableMap" | "PersistentMap"
+        )
+    )
 }
 
 /// How a `by <delegate>` expression determines the value its local reads as.
@@ -843,9 +863,8 @@ pub(super) fn infer_expr_type_as_written(
     bytes: &[u8],
     deps: &impl InferDeps,
     uri: &Url,
-) -> Option<(String, Url)> {
+) -> Option<ResolvedType> {
     infer_initializer_type(expression, bytes, deps, uri, 0)
-        .map(|resolved| with_origin(&resolved, uri))
 }
 
 /// The type of a local's initializer, keeping `?` and type arguments where

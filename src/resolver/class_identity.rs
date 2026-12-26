@@ -3,7 +3,7 @@
 use tower_lsp::lsp_types::{Location, SymbolKind, Url};
 
 use crate::indexer::Indexer;
-use crate::kotlin_type::ClassIdentity;
+use crate::kotlin_type::{builtin_package, ClassIdentity};
 use crate::resolver::find::find_name_scoped_to_container;
 use crate::resolver::package::location_package;
 use crate::resolver::{
@@ -151,48 +151,4 @@ fn builtin_identity(written: &str) -> Option<ClassIdentity> {
     let builtin = builtin_package(name)?;
     let names_it = package.is_none_or(|package| package == builtin);
     names_it.then(|| ClassIdentity::new(builtin, name))
-}
-
-/// The package of a type visible without an import.
-pub(crate) fn builtin_package(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "Collection"
-        | "Iterable"
-        | "Iterator"
-        | "List"
-        | "ListIterator"
-        | "Map"
-        | "MutableCollection"
-        | "MutableIterable"
-        | "MutableIterator"
-        | "MutableList"
-        | "MutableListIterator"
-        | "MutableMap"
-        | "MutableSet"
-        | "Set" => "kotlin.collections",
-        "Sequence" => "kotlin.sequences",
-        "Appendable" | "MatchResult" | "Regex" => "kotlin.text",
-        "CharProgression" | "CharRange" | "ClosedRange" | "IntProgression" | "IntRange"
-        | "LongProgression" | "LongRange" => "kotlin.ranges",
-        "AutoCloseable"
-        | "Class"
-        | "Error"
-        | "Exception"
-        | "IllegalArgumentException"
-        | "IllegalStateException"
-        | "IndexOutOfBoundsException"
-        | "NullPointerException"
-        | "Object"
-        | "RuntimeException"
-        | "Runnable"
-        | "StringBuilder"
-        | "Thread"
-        | "UnsupportedOperationException" => "java.lang",
-        "Any" | "Array" | "Boolean" | "BooleanArray" | "Byte" | "ByteArray" | "Char"
-        | "CharArray" | "CharSequence" | "Cloneable" | "Comparable" | "Comparator" | "Double"
-        | "DoubleArray" | "Enum" | "Float" | "FloatArray" | "Int" | "IntArray" | "Lazy"
-        | "Long" | "LongArray" | "Nothing" | "Number" | "Pair" | "Result" | "Short"
-        | "ShortArray" | "String" | "Throwable" | "Triple" | "Unit" => "kotlin",
-        _ => return None,
-    })
 }

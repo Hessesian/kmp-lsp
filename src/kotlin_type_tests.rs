@@ -337,3 +337,48 @@ fn one_spelling_in_a_jar_is_not_one_class() {
     let item = ResolvedType::from_declaration_text("Unindexed", &scope);
     assert_eq!(item.same_type(&item), TypeEquality::Undetermined);
 }
+
+#[test]
+fn bound_argument_walks_heads_and_arguments_in_parallel() {
+    let bound = |declared: &str, written: &str| {
+        identified("app", written)
+            .bound_argument(&identified("lib", declared), "T")
+            .map(|bound| bound.to_string())
+    };
+    assert_eq!(
+        bound("Box<T>", "Box<Apple>"),
+        None,
+        "lib.Box is not app.Box"
+    );
+    let same_box = |declared: &str, written: &str| {
+        identified("lib", written)
+            .bound_argument(&identified("lib", declared), "T")
+            .map(|bound| bound.to_string())
+    };
+    assert_eq!(same_box("Box<T>", "Box<Apple>").as_deref(), Some("Apple"));
+    assert_eq!(same_box("Box<T?>", "Box<Apple?>").as_deref(), Some("Apple"));
+    assert_eq!(same_box("Pair<T, T>", "Pair<Apple, Banana>"), None);
+    assert_eq!(
+        same_box("Pair<T, T>", "Pair<Apple, Apple>").as_deref(),
+        Some("Apple")
+    );
+    assert_eq!(same_box("Box<T>", "Other<Apple>"), None);
+    assert_eq!(same_box("Box<Box<T>>", "Box<Apple>"), None);
+    assert_eq!(same_box("Box<Int>", "Box<Apple>"), None, "T does not occur");
+}
+
+#[test]
+fn bound_argument_keeps_the_scope_it_was_written_in() {
+    let written = identified("lib", "Box<Apple>");
+    let bound = written
+        .bound_argument(&identified("lib", "Box<T>"), "T")
+        .expect("bound");
+    assert_eq!(
+        bound.same_type(&identified("lib", "Apple")),
+        TypeEquality::Same
+    );
+    assert_eq!(
+        bound.same_type(&identified("app", "Apple")),
+        TypeEquality::Different
+    );
+}
