@@ -881,6 +881,18 @@ fn infer_this_expr_type(
     if !is_unlabelled {
         return None;
     }
+    infer_implicit_receiver_type(node, bytes, deps, uri)
+}
+
+/// The type an unlabelled `this` has at `node`: the innermost receiver
+/// lambda's receiver, an extension function's receiver, or the enclosing
+/// class — the receiver an implicit-receiver call at `node` is made on.
+pub(crate) fn infer_implicit_receiver_type(
+    node: Node<'_>,
+    bytes: &[u8],
+    deps: &impl InferDeps,
+    uri: &Url,
+) -> Option<ResolvedType> {
     let start = node.start_position();
     let col = crate::text_utils::ts_byte_col_to_utf16(bytes, &[], start.row, start.column);
     deps.find_contextual_type("this", uri, start.row, col)

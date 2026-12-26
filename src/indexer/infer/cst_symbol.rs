@@ -271,18 +271,12 @@ pub(crate) fn classify_symbol_with(
         // doesn't silently masquerade as a real receiver type (house
         // decoy: `untypeable_receiver_yields_no_receiver_type`).
         let receiver_type = navigation_receiver_node(nav).and_then(|receiver| {
-            let Resolution::Resolved(resolved) =
-                CstQuery::new(receiver, doc, indexer, uri).expr_type()
-            else {
-                return None;
-            };
-            // The inferred type is as-written (`Box<out Texts>`, `User?`);
-            // the known-type gate wants the type's own name, not its type
-            // arguments or nullability; a qualified name is validated where
-            // it was written.
-            let type_path = resolved.type_path();
-            names_a_known_type(indexer, &type_path, resolved.resolution_scope(uri))
-                .then_some(resolved)
+            known_receiver_type(
+                CstQuery::new(receiver, doc, indexer, uri).expr_type(),
+                indexer,
+                uri,
+                &names_a_known_type,
+            )
         });
         return Some(SymbolAtCursor {
             name,
@@ -303,14 +297,44 @@ pub(crate) fn classify_symbol_with(
     });
     let is_call = bare_call_expr.is_some();
     let shape = bare_call_expr.map(|expr| super::cst_lambda::call_shape_of(expr, &doc.bytes));
+    // A bare `copy(...)` is always a data class's synthetic member called on
+    // the implicit receiver (`setState { copy(a = 1) }`), never a free function
+    // in scope by name.
+    let is_implicit_copy_call = is_call && name == crate::parser::DATA_CLASS_COPY;
+    let receiver_type = is_implicit_copy_call
+        .then(|| {
+            known_receiver_type(
+                CstQuery::new(node, doc, indexer, uri).implicit_receiver_type(),
+                indexer,
+                uri,
+                &names_a_known_type,
+            )
+        })
+        .flatten();
     Some(SymbolAtCursor {
         name,
         role: SymbolRole::Reference {
-            receiver_type: None,
+            receiver_type,
             is_call,
             shape,
         },
     })
+}
+
+/// `inferred`, kept only when it names a type the index knows. The inferred
+/// type is as-written (`Box<out Texts>`, `User?`); the gate checks the type's
+/// own name, validated where it was written.
+fn known_receiver_type(
+    inferred: Resolution<ResolvedType>,
+    indexer: &Indexer,
+    uri: &Url,
+    names_a_known_type: &impl Fn(&Indexer, &str, &Url) -> bool,
+) -> Option<ResolvedType> {
+    let Resolution::Resolved(resolved) = inferred else {
+        return None;
+    };
+    let type_path = resolved.type_path();
+    names_a_known_type(indexer, &type_path, resolved.resolution_scope(uri)).then_some(resolved)
 }
 
 /// For the local variable / lambda-parameter the cursor is on (either its
