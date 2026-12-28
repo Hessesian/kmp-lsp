@@ -475,3 +475,20 @@ fn hover_on_bare_copy_shows_the_enclosing_data_class_member() {
     let text = hover_text(&hover);
     assert!(text.contains("data class State(val a: Int)"), "{text}");
 }
+
+#[test]
+fn hover_on_an_ordinary_copy_overload_follows_the_call_shape() {
+    let src = "fun copy(): Int = 0\n\
+               fun copy(times: Int): Int = times\n\
+               fun run() = copy(2)\n";
+    let idx = Indexer::new();
+    let uri = Url::parse("file:///t/Overloads.kt").unwrap();
+    idx.index_content(&uri, src);
+    idx.store_live_tree(&uri, src);
+    let column = src.lines().nth(2).unwrap().find("copy").unwrap();
+    let position = Position::new(2, column as u32);
+    let ctx = CursorContext::build(&idx, &uri, position).unwrap();
+    let hover = compute_hover(&idx, &ctx, &uri, position).expect("expected a hover result");
+    let text = hover_text(&hover);
+    assert!(text.contains("times: Int"), "{text}");
+}

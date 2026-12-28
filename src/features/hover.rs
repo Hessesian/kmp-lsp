@@ -5,6 +5,7 @@
 //! `build_subst_map`) depends on `IndexRead`, and `WorkspaceRead: IndexRead`.
 //! Migrating these to the new traits is tracked as part of F5 cleanup.
 
+use crate::indexer::infer::cst_symbol::SymbolRole;
 use crate::resolver::identity::{classify_cursor, resolve_identity, NavigationSource};
 use tower_lsp::lsp_types::{
     Hover, HoverContents, Location, MarkupContent, MarkupKind, Position, Url,
@@ -256,17 +257,26 @@ fn call_callee_hover<W: WorkspaceRead>(
 ) -> Option<Option<Hover>> {
     let indexer = workspace.as_indexer()?;
     let shape = crate::features::definition::call_shape_at_callee(indexer, uri, position)?;
-    // A bare `copy` is picked by its receiver, never by name.
-    let mut locations = if ctx.word == crate::parser::DATA_CLASS_COPY {
-        classify_cursor(indexer, uri, position)
-            .map(|symbol| match resolve_identity(&symbol, indexer, uri) {
-                NavigationSource::CstResolved(definitions)
-                | NavigationSource::NameScan(definitions) => definitions.0,
-            })
-            .unwrap_or_default()
-    } else {
-        indexer.find_definition_for_call(&ctx.word, uri, shape)
-    };
+    // A `copy` with a known receiver is that receiver's; anything else is
+    // picked by name and call shape.
+    let on_receiver = (ctx.word == crate::parser::DATA_CLASS_COPY)
+        .then(|| classify_cursor(indexer, uri, position))
+        .flatten()
+        .filter(|symbol| {
+            matches!(
+                symbol.role,
+                SymbolRole::Reference {
+                    receiver_type: Some(_),
+                    ..
+                }
+            )
+        })
+        .map(|symbol| match resolve_identity(&symbol, indexer, uri) {
+            NavigationSource::CstResolved(definitions)
+            | NavigationSource::NameScan(definitions) => definitions.0,
+        });
+    let mut locations =
+        on_receiver.unwrap_or_else(|| indexer.find_definition_for_call(&ctx.word, uri, shape));
     if locations.is_empty() {
         // Same reasoning as goto-definition: a bare call inside an extension
         // function's own body may target a same-named member/extension of

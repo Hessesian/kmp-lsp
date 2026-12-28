@@ -588,3 +588,23 @@ async fn goto_definition_unqualified_copy_reference_lands_on_enclosing_class() {
                }\n";
     assert_eq!(copy_definition_lines(src, 2, "::copy").await, vec![1]);
 }
+
+#[tokio::test]
+async fn goto_definition_copy_parameter_shadows_the_implicit_receiver() {
+    let src = "data class State(val a: Int) {\n\
+                   fun next(\n\
+                       copy: (Int) -> Int,\n\
+                   ) = copy(1)\n\
+               }\n";
+    assert_eq!(copy_definition_lines(src, 3, "= copy").await, vec![2]);
+}
+
+/// A member extension has both its extension receiver and the class around it.
+#[tokio::test]
+async fn goto_definition_bare_copy_in_member_extension_reaches_the_enclosing_class() {
+    let src = "class Plain\n\
+               data class State(val a: Int) {\n\
+                   fun Plain.bump() = copy(a = 1)\n\
+               }\n";
+    assert_eq!(copy_definition_lines(src, 2, "= copy").await, vec![1]);
+}

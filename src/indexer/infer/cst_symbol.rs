@@ -301,13 +301,14 @@ pub(crate) fn classify_symbol_with(
     let is_call = bare_call_expr.is_some();
     let shape = bare_call_expr.map(|expr| super::cst_lambda::call_shape_of(expr, &doc.bytes));
     // A bare `copy(...)` or `::copy` means a data class's synthetic member on
-    // an implicit receiver, unless a local function takes the name.
+    // an implicit receiver, unless a local function or binding takes the name.
     let is_callable_reference = node.parent().is_some_and(|parent| {
         parent.kind() == KIND_CALLABLE_REF && parent.named_child_count() == 1
     });
     let is_implicit_copy = name == crate::parser::DATA_CLASS_COPY
         && (is_call || is_callable_reference)
-        && !has_local_function(node, &doc.bytes, &name);
+        && !has_local_function(node, &doc.bytes, &name)
+        && matches!(local_binding_at(node, &doc.bytes), LocalBinding::NotLocal);
     let receiver_type = is_implicit_copy
         .then(|| {
             implicit_receivers(node, doc, indexer, uri)
