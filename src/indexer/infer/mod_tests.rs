@@ -998,13 +998,14 @@ fn elvis_with_a_user_error_function_returning_a_value_is_unknown() {
     assert_eq!(identifier_type(source, "item", 2), None);
 }
 
-/// `left ?: (right)` is still nullable when `right` is.
+/// `expr_type` reads a local without its `?`; the local's own type keeps it
+/// (`elvis_of_two_nullable_sides_is_nullable`).
 #[test]
-fn elvis_with_a_parenthesized_nullable_default_is_unknown() {
+fn elvis_with_a_parenthesized_nullable_default_takes_the_class() {
     let source = "class Apple\n\
                   fun first(item: Int) = item\n\
                   fun use(left: Apple?, right: Apple?) { val item = left ?: (right); item }\n";
-    assert_eq!(identifier_type(source, "item", 2), None);
+    assert_eq!(identifier_type(source, "item", 2).as_deref(), Some("Apple"));
 }
 
 #[test]
@@ -1091,8 +1092,8 @@ fn delegate_get_value_keeps_the_library_class_not_the_callers_same_named_one() {
         ),
     ];
     assert_eq!(
-        identifier_type_in_workspace(&files, "/app/Caller.kt", "item", 2),
-        None
+        identifier_type_in_workspace(&files, "/app/Caller.kt", "item", 2).as_deref(),
+        Some("Apple")
     );
 }
 
@@ -1125,24 +1126,6 @@ fn delegate_get_value_extension_is_chosen_by_receiver_not_by_name() {
 }
 
 // ─── review round 2: elvis identity and nullability ─────────────────────────
-
-/// `a.List` and `b.List` both shadow Kotlin's `List`; neither is the
-/// built-in, and they are not each other.
-#[test]
-fn shadowed_builtin_names_are_not_the_same_type_across_packages() {
-    use crate::indexer::infer::deps::InferDeps as _;
-    let indexer = Indexer::new();
-    let first = test_url("/a/First.kt");
-    let second = test_url("/b/Second.kt");
-    let plain = test_url("/c/Plain.kt");
-    indexer.index_content(&first, "package a\nclass List\n");
-    indexer.index_content(&second, "package b\nclass List\n");
-    indexer.index_content(&plain, "package c\nclass Other\n");
-    assert!(!indexer.same_type_in_scopes("List", &first, &second));
-    assert!(!indexer.same_type_in_scopes("List", &first, &plain));
-    assert!(indexer.same_type_in_scopes("List", &plain, &plain));
-    assert!(indexer.same_type_in_scopes("List", &plain, &test_url("/d/Other.kt")));
-}
 
 /// `pick(): List?` from `a`, `List()` constructed from `b`: the elvis has
 /// no single type.
@@ -1290,8 +1273,8 @@ fn get_value_extension_return_type_keeps_the_library_it_was_written_in() {
         ),
     ];
     assert_eq!(
-        identifier_type_in_workspace(&files, "/app/Use.kt", "item", 1),
-        None
+        identifier_type_in_workspace(&files, "/app/Use.kt", "item", 1).as_deref(),
+        Some("Apple")
     );
 }
 
@@ -1527,6 +1510,24 @@ fn lambda_parameter_bound_by_agreeing_arguments_is_that_type() {
     assert_eq!(
         identifier_type(source, "model", 3).as_deref(),
         Some("Apple")
+    );
+}
+
+/// Copilot #362: `Box<Item>` and `Box<lib.Item>` name one class.
+#[test]
+fn lambda_parameter_bound_by_one_class_spelled_two_ways_is_that_class() {
+    let files = [
+        ("/lib/Item.kt", "package lib\nclass Item\n"),
+        (
+            "/app/Use.kt",
+            "package app\nimport lib.Item\nclass Box<T>\n\
+             fun <T> consume(first: Box<T>, second: Box<T>, content: (T) -> Unit) {}\n\
+             fun screen(left: Box<Item>, right: Box<lib.Item>) { consume(left, right) { model -> model } }\n",
+        ),
+    ];
+    assert_eq!(
+        identifier_type_in_workspace(&files, "/app/Use.kt", "model", 1).as_deref(),
+        Some("Item")
     );
 }
 

@@ -3856,17 +3856,17 @@ fn trailing_lambda_prefers_applicable_receiver_lambda_extension_over_inherited()
     assert_ne!(implicit.as_deref(), Some("String"), "{implicit:?}");
 }
 
-/// `KOTLIN_BUILTIN_TYPES` lists `kotlin.*` then `java.lang.*`: a lookup that
-/// assumed one sorted run misses the second half.
+/// Every name of the built-in table is a class in a file that declares none.
 #[test]
 fn every_builtin_type_names_a_type_in_scope() {
     let idx = Indexer::new();
     let caller = uri("/app/Caller.kt");
     idx.index_content(&caller, "package app\n");
-    for builtin in crate::text_utils::KOTLIN_BUILTIN_TYPES {
+    for builtin in crate::kotlin_type::KOTLIN_BUILTINS {
         assert!(
-            idx.names_type_in_scope(builtin, &caller),
-            "{builtin} is a builtin type"
+            idx.class_identity(builtin.name, &caller).is_some(),
+            "{} is a builtin type",
+            builtin.name
         );
     }
 }

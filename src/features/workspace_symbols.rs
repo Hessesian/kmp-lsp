@@ -110,10 +110,10 @@ async fn rg_symbol_search(
     // this tradeoff avoids a pointless full-workspace scan for names that
     // are almost certainly from `kotlin.*` or `java.lang.*`.
     {
-        use crate::text_utils::KOTLIN_BUILTIN_TYPES;
-        if KOTLIN_BUILTIN_TYPES
+        use crate::kotlin_type::KOTLIN_BUILTINS;
+        if KOTLIN_BUILTINS
             .iter()
-            .any(|t| t.eq_ignore_ascii_case(&query.name))
+            .any(|builtin| builtin.name.eq_ignore_ascii_case(&query.name))
         {
             log::trace!("workspace_symbols: skip stdlib type {}", query.name);
             return vec![];

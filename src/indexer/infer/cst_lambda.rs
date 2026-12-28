@@ -1,5 +1,6 @@
 //! CST-backed lambda context helpers.
 
+use crate::kotlin_type::{ResolvedType, TypeEquality, TypeHead, TypeScope};
 use tower_lsp::lsp_types::Url;
 
 use crate::indexer::Indexer;
@@ -20,7 +21,7 @@ use super::lambda_resolution::{ExtractedTypeKind, GenericParamSource, LambdaPara
 use super::sig::{last_fun_param_type_str, nth_fun_param_type_str, strip_trailing_call_args};
 use super::type_subst::{
     build_ext_fn_type_subst, find_last_dot_at_depth_zero, is_declared_type_param, is_generic_param,
-    mentions_identifier, same_type_constructors, try_substitute_ext_fn_type_param,
+    mentions_identifier, try_substitute_ext_fn_type_param,
 };
 
 /// Tri-state result of classifying a lambda's `this`-receiver context.
@@ -844,10 +845,11 @@ fn finalize_resolution<'tree>(
 
 /// The concrete type a function's own type parameter `extracted` takes at
 /// `call_expr`, bound by the value arguments: each declared parameter that
-/// mentions a type parameter (`data: StatefulModel<T>`) is unified with its
-/// argument's written type (`StatefulModel<Content>` binds `T` to
-/// `Content`). The answer must name a type `uri` can see, since it is looked
-/// up there; otherwise, and when no argument binds it, unknown.
+/// mentions a type parameter (`data: StatefulModel<T>`) is matched with its
+/// argument's type (`StatefulModel<Content>` binds `T` to `Content`), each
+/// bound part keeping the file it was written in. The answer must name the
+/// same class from `uri`, since it is looked up there; otherwise, and when no
+/// argument binds it, unknown.
 fn type_parameter_bound_by_arguments(
     extracted: &str,
     type_params: &[String],
@@ -865,7 +867,13 @@ fn type_parameter_bound_by_arguments(
         call_shape_of(call_expr, bytes),
     )?;
     let arguments = call_expr.find_value_arguments()?;
-    let mut bindings: Vec<(String, Url)> = Vec::new();
+    // shortcut: the signature text carries no file, so its names are looked
+    // up from the caller; upgrade when callable lookups report their origin (S3).
+    let declared_scope = TypeScope {
+        file: uri,
+        type_parameters: type_params,
+    };
+    let mut bindings: Vec<ResolvedType> = Vec::new();
     for argument in arguments.children_of_kind(KIND_VALUE_ARG) {
         let declared = match argument.named_arg_label(bytes) {
             Some(label) => find_named_param_type_in_sig(&signature, &label),
@@ -881,51 +889,34 @@ fn type_parameter_bound_by_arguments(
         }
         let mut cursor = argument.walk();
         let expression = argument.named_children(&mut cursor).last()?;
-        let (written, written_in) =
-            super::expr_type::infer_expr_type_as_written(expression, bytes, deps, uri)?;
-        if !same_type_constructors(&declared, &written, type_params) {
-            return None;
-        }
-        let substitution = build_ext_fn_type_subst(&declared, &written, type_params);
-        if !substitution_reproduces(&declared, &written, &substitution) {
-            // One parameter bound to two different types by this argument.
-            return None;
-        }
-        let concrete = substitution
-            .get(extracted)
-            .filter(|concrete| concrete.as_str() != extracted)?;
-        bindings.push((concrete.clone(), written_in));
+        let written = super::expr_type::infer_expr_type_as_written(expression, bytes, deps, uri)?;
+        let declared = ResolvedType::from_declaration_text(&declared, &declared_scope);
+        let bound = super::expr_type::identified(&written, deps)
+            .bound_argument(&super::expr_type::identified(&declared, deps), extracted)?;
+        bindings.push(bound);
     }
-    let (bound, written_in) = bindings.first()?.clone();
+    let (first, others) = bindings.split_first()?;
     // Unrelated argument types would need a common supertype, and the same
     // spelling in two packages is two types.
-    let arguments_agree = bindings.iter().all(|(concrete, binding_scope)| {
-        *concrete == bound && deps.same_type_in_scopes(&bound, &written_in, binding_scope)
+    let arguments_agree = others.iter().all(|other| {
+        first.same_type(other) == TypeEquality::Same && first.is_nullable() == other.is_nullable()
     });
-    // The name is looked up from `uri`, so it must name the argument's own class there.
-    let names_the_same_type =
-        deps.names_type_in_scope(&bound, uri) && deps.same_type_in_scopes(&bound, &written_in, uri);
+    // shortcut: the answer is text, looked up again from `uri`, so it must
+    // name the bound class there too; upgrade when it is returned typed (S3).
+    let bound = first.to_string();
+    let in_caller = super::expr_type::identified(
+        &ResolvedType::from_declaration_text(
+            &bound,
+            &TypeScope {
+                file: uri,
+                type_parameters: &[],
+            },
+        ),
+        deps,
+    );
+    let names_the_same_type = matches!(in_caller.head(), TypeHead::Class { .. })
+        && first.same_type(&in_caller) == TypeEquality::Same;
     (arguments_agree && names_the_same_type).then_some(bound)
-}
-
-/// Whether substituting `substitution` into `declared` gives back `written`:
-/// a type parameter that occurs twice (`Pair<T, T>`) and met two different
-/// types (`Pair<Apple, Banana>`) keeps only one of them in the map.
-fn substitution_reproduces(
-    declared: &str,
-    written: &str,
-    substitution: &std::collections::HashMap<String, String>,
-) -> bool {
-    let comparable = |type_text: &str| {
-        type_text
-            .chars()
-            .filter(|char| !char.is_whitespace())
-            .collect::<String>()
-            .strip_nullable()
-            .to_owned()
-    };
-    let applied = crate::indexer::apply_type_subst(declared, substitution);
-    comparable(&applied) == comparable(written)
 }
 
 /// Resolve a generic lambda parameter type to a concrete type via the

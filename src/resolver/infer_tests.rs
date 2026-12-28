@@ -2309,9 +2309,15 @@ fn supertype_substitution_reads_type_params_of_the_imported_base() {
         }
         idx.index_content(&derived, derived_source);
         idx.index_content(&caller, caller_source);
-        let answer =
-            find_method_return_type_via_supertypes_declared(&idx, "Derived", "get", Some(&caller))
-                .map(|declared| declared.type_name);
+        let answer = find_method_return_type_via_supertypes_declared(
+            &idx,
+            "Derived",
+            "get",
+            Some(&caller),
+            None,
+        )
+        .declared()
+        .map(|declared| declared.type_name);
         assert_eq!(answer.as_deref(), Some("String"), "{order_name}");
     }
 }
