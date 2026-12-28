@@ -640,3 +640,98 @@ fn nullable_diagnostics_survives_a_pathologically_deep_field_chain() {
     let (uri, idx, src) = setup(&[("/a.kt", &src)]);
     let _ = run_diagnostics(&idx, &uri, &src);
 }
+
+// ── null checks narrow the rest of their scope ────────────────────────────
+
+/// Diagnostics for `body` inside a function taking a nullable `account`.
+fn flagged_in(body: &str) -> Vec<u32> {
+    let source = format!(
+        "class Value {{ fun load() {{}} }}\n\
+         class Account(val value: Value?) {{ fun load() {{}} }}\n\
+         fun caller(account: Account?, flag: Boolean) {{\n\
+         {body}\n\
+         }}\n"
+    );
+    let (uri, idx, src) = setup(&[("/a.kt", &source)]);
+    run_diagnostics(&idx, &uri, &src)
+        .iter()
+        .map(|diagnostic| diagnostic.range.start.line - 3)
+        .collect()
+}
+
+#[test]
+fn null_check_narrows_where_it_holds() {
+    let narrowed = [
+        "if (account != null) { account.load() }",
+        "if (account == null) return\naccount.load()",
+        "if (account == null) { return }\naccount.load()",
+        "if (account == null) throw Exception()\naccount.load()",
+        "if (account == null) error(\"none\")\naccount.load()",
+        "if (account == null) {} else account.load()",
+        "if (account != null && flag) account.load()",
+        "if (account == null || flag) return\naccount.load()",
+        "if (!(account == null)) account.load()",
+        "account != null && account.load() == Unit",
+        "account == null || account.load() == Unit",
+        "val found = account ?: return\naccount.load()",
+        "account ?: return\naccount.load()",
+        "requireNotNull(account)\naccount.load()",
+        "require(account != null)\naccount.load()",
+        "account!!\naccount.load()",
+        "if (account is Account) account.load()",
+        "if (account !is Account) return\naccount.load()",
+        "while (account != null) { account.load() }",
+        "if (account != null) { run { account.load() } }",
+    ];
+    for body in narrowed {
+        assert!(flagged_in(body).is_empty(), "false error for:\n{body}");
+    }
+}
+
+#[test]
+fn safe_call_check_narrows_every_safe_called_receiver() {
+    let narrowed = [
+        "if (account?.value != null) { account.load() }",
+        "if (account?.value != null) { account.value.load() }",
+        "if (account?.value == null) return\naccount.load()\naccount.value.load()",
+        "val value = account?.value ?: return\naccount.load()",
+    ];
+    for body in narrowed {
+        assert!(flagged_in(body).is_empty(), "false error for:\n{body}");
+    }
+}
+
+#[test]
+fn null_check_does_not_narrow_where_it_does_not_hold() {
+    let flagged = [
+        ("if (account != null) {}\naccount.load()", 1),
+        ("if (account == null) account.load()", 0),
+        ("if (account != null) {} else account.load()", 0),
+        ("if (account != null || flag) account.load()", 0),
+        ("if (account == null && flag) return\naccount.load()", 1),
+        ("if (account == null) {}\naccount.load()", 1),
+        ("if (account?.value == null) account.load()", 0),
+        ("account.load()\nif (account == null) return", 0),
+        (
+            "if (flag) { if (account == null) return }\naccount.load()",
+            1,
+        ),
+    ];
+    for (body, line) in flagged {
+        assert_eq!(flagged_in(body), vec![line], "missed error for:\n{body}");
+    }
+}
+
+#[test]
+fn reassignment_ends_the_narrowing() {
+    let source = "class Account { fun load() {} }\n\
+                  fun other(): Account? = null\n\
+                  fun caller() {\n\
+                  var account: Account? = other()\n\
+                  if (account == null) return\n\
+                  account = other()\n\
+                  account.load()\n\
+                  }\n";
+    let (uri, idx, src) = setup(&[("/a.kt", source)]);
+    assert_eq!(run_diagnostics(&idx, &uri, &src).len(), 1);
+}

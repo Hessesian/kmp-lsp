@@ -74,6 +74,7 @@ pub(crate) mod expr_type;
 pub(crate) mod it_this;
 pub(crate) mod lambda;
 pub(crate) mod lambda_resolution;
+pub(crate) mod narrowing;
 pub(crate) mod sig;
 pub(crate) mod speculative;
 pub(crate) mod type_subst;

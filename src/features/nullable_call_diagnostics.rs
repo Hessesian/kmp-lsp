@@ -16,10 +16,14 @@
 //!   result `getFoo().bar`, an index `xs[0]`, or a `?.`/`::` in the chain).
 //! - `this`/`super` receivers.
 //! - Names that don't resolve to either a member or a known extension (could be
-//!   an unindexed JAR/stdlib symbol, smart-cast, etc.) — skip rather than guess.
+//!   an unindexed JAR/stdlib symbol, etc.) — skip rather than guess.
+//!
+//! A receiver that an earlier check proved non-null is not reported; see
+//! [`crate::indexer::infer::narrowing`].
 
 use tower_lsp::lsp_types::*;
 
+use crate::indexer::infer::narrowing::NullNarrowing;
 use crate::indexer::{live_tree::LiveDoc, Indexer};
 use crate::node_ext::NodeExt;
 use crate::queries::{KIND_NAV_EXPR, KIND_SIMPLE_IDENT};
@@ -51,9 +55,12 @@ pub(crate) fn nullable_dot_call_diagnostics(
     //     not a concrete leaf type, so a concrete-leaf lookup never matches
     //     them — `s.let { }` on a nullable `s` is never flagged.
     let bytes = &doc.bytes;
+    let narrowing = NullNarrowing::of(doc.tree.root_node(), bytes);
     let mut diagnostics = Vec::new();
     for node in crate::indexer::walk::descendants(doc.tree.root_node()) {
-        check_nav_node(node, bytes, indexer, uri, &mut diagnostics);
+        if !narrowing.receiver_is_non_null(node) {
+            check_nav_node(node, bytes, indexer, uri, &mut diagnostics);
+        }
     }
     diagnostics
 }
