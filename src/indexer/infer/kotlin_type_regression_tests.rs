@@ -1493,3 +1493,33 @@ fn an_inapplicable_member_operator_leaves_the_extension() {
     );
     assert_eq!(fixture.local_class("total", 1), class("app", "Other"));
 }
+
+#[test]
+fn a_nested_data_class_does_not_share_overloads_with_its_namesake() {
+    let fixture = Fixture::new(
+        "package app\n\
+         class Left\nclass Right\n\
+         object A { data class Service(val a: Int) { fun get(): Left = Left() } }\n\
+         object B { data class Service(val a: Int) { fun get(): Right = Right() } }\n\
+         fun show(service: A.Service) {\n\
+         \x20   val got = service.get()\n\
+         \x20   got\n\
+         }\n",
+    );
+    assert_eq!(fixture.local_class("got", 1), class("app", "Left"));
+}
+
+#[test]
+fn a_member_without_the_operator_modifier_is_not_an_operator() {
+    let fixture = Fixture::new(
+        "package app\n\
+         class Other\n\
+         class Money { fun plus(other: Int): Money = this }\n\
+         operator fun Money.plus(other: Int): Other = Other()\n\
+         fun show(money: Money) {\n\
+         \x20   val total = money + 1\n\
+         \x20   total\n\
+         }\n",
+    );
+    assert_eq!(fixture.local_class("total", 1), class("app", "Other"));
+}

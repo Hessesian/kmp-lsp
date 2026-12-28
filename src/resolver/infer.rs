@@ -1786,11 +1786,7 @@ fn member_return_in_class(
         return MemberReturn::NotDeclared;
     };
     let is_type_base = |symbol: &&SymbolEntry| {
-        symbol.name == type_base
-            && matches!(
-                symbol.kind,
-                SymbolKind::CLASS | SymbolKind::INTERFACE | SymbolKind::OBJECT
-            )
+        symbol.name == type_base && super::class_identity::CLASS_LIKE.contains(&symbol.kind)
     };
     let class = file_data
         .symbols
@@ -1809,9 +1805,12 @@ fn member_return_in_class(
         class,
     };
     let mut shaped = callable.fitting_shape(overloads, call);
-    // A member operator the operand can't be passed to leaves the extension.
+    // A member that isn't an operator, or that the operand can't be passed to,
+    // leaves the extension.
     if let Some(call) = call.filter(|call| call.operator_use_site.is_some()) {
-        shaped.retain(|symbol| callable.arguments_fit(symbol, call));
+        shaped.retain(|symbol| {
+            may_be_operator(symbol, &location.uri) && callable.arguments_fit(symbol, call)
+        });
     }
     let infer = |symbol| member_declared_return(indexer, &file_data, &location.uri, symbol);
     if let [only] = shaped[..] {
@@ -2070,6 +2069,14 @@ fn argument_fits(indexer: &Indexer, parameter: &ResolvedType, argument: &Resolve
         0,
     );
     agreement != super::ReceiverTypeAgreement::Unrelated
+}
+
+/// Whether an operator expression can call `symbol`. An `override` inherits the
+/// modifier, and Java has none.
+fn may_be_operator(symbol: &SymbolEntry, uri: &Url) -> bool {
+    symbol.kind == SymbolKind::OPERATOR
+        || symbol.detail.contains("override ")
+        || crate::Language::from_path(uri.path()) != crate::Language::Kotlin
 }
 
 fn is_member_function(symbol: &SymbolEntry, method_name: &str, type_base: &str) -> bool {

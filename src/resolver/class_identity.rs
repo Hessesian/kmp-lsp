@@ -17,7 +17,7 @@ use crate::resolver::{
 };
 use crate::StrExt as _;
 
-const CLASS_LIKE: [SymbolKind; 5] = [
+pub(crate) const CLASS_LIKE: [SymbolKind; 5] = [
     SymbolKind::CLASS,
     SymbolKind::INTERFACE,
     SymbolKind::ENUM,
