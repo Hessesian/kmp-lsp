@@ -492,3 +492,21 @@ fn hover_on_an_ordinary_copy_overload_follows_the_call_shape() {
     let text = hover_text(&hover);
     assert!(text.contains("times: Int"), "{text}");
 }
+
+#[test]
+fn hover_on_an_unqualified_copy_reference_shows_the_enclosing_data_class() {
+    let src = "data class Args(val other: Int)\n\
+               data class State(val a: Int) {\n\
+               \x20   fun copier() = ::copy\n\
+               }\n";
+    let idx = Indexer::new();
+    let uri = Url::parse("file:///t/CopyReference.kt").unwrap();
+    idx.index_content(&uri, src);
+    idx.store_live_tree(&uri, src);
+    let column = src.lines().nth(2).unwrap().find("::copy").unwrap() + 2;
+    let position = Position::new(2, column as u32);
+    let ctx = CursorContext::build(&idx, &uri, position).unwrap();
+    let hover = compute_hover(&idx, &ctx, &uri, position).expect("expected a hover result");
+    let text = hover_text(&hover);
+    assert!(text.contains("data class State(val a: Int)"), "{text}");
+}

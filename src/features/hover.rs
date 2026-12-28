@@ -256,7 +256,6 @@ fn call_callee_hover<W: WorkspaceRead>(
     position: Position,
 ) -> Option<Option<Hover>> {
     let indexer = workspace.as_indexer()?;
-    let shape = crate::features::definition::call_shape_at_callee(indexer, uri, position)?;
     // A `copy` with a known receiver is that receiver's; anything else is
     // picked by name and call shape.
     let on_receiver = (ctx.word == crate::parser::DATA_CLASS_COPY)
@@ -275,20 +274,10 @@ fn call_callee_hover<W: WorkspaceRead>(
             NavigationSource::CstResolved(definitions)
             | NavigationSource::NameScan(definitions) => definitions.0,
         });
-    let mut locations =
-        on_receiver.unwrap_or_else(|| indexer.find_definition_for_call(&ctx.word, uri, shape));
-    if locations.is_empty() {
-        // Same reasoning as goto-definition: a bare call inside an extension
-        // function's own body may target a same-named member/extension of
-        // that function's *own* receiver (an implicit `this.name(...)`),
-        // which the plain bare-name lookup above has no way to see.
-        if let Some(receiver) =
-            crate::features::definition::enclosing_extension_receiver_at(indexer, uri, position)
-        {
-            locations = indexer
-                .find_definition_for_implicit_receiver_call(&receiver, &ctx.word, uri, shape);
-        }
-    }
+    let locations = match on_receiver {
+        Some(locations) => locations,
+        None => callee_locations_by_name(indexer, &ctx.word, uri, position)?,
+    };
     let location = locations.into_iter().next();
     Some(location.and_then(|location| {
         let info = enrich_at_location(
@@ -300,6 +289,30 @@ fn call_callee_hover<W: WorkspaceRead>(
         )?;
         Some(make_markdown_hover(format_symbol_hover(&info, uri.path())))
     }))
+}
+
+/// The call's candidates by name and shape; `None` when `position` is no callee.
+fn callee_locations_by_name(
+    indexer: &crate::indexer::Indexer,
+    name: &str,
+    uri: &Url,
+    position: Position,
+) -> Option<Vec<Location>> {
+    let shape = crate::features::definition::call_shape_at_callee(indexer, uri, position)?;
+    let mut locations = indexer.find_definition_for_call(name, uri, shape);
+    if locations.is_empty() {
+        // Same reasoning as goto-definition: a bare call inside an extension
+        // function's own body may target a same-named member/extension of
+        // that function's *own* receiver (an implicit `this.name(...)`),
+        // which the plain bare-name lookup above has no way to see.
+        if let Some(receiver) =
+            crate::features::definition::enclosing_extension_receiver_at(indexer, uri, position)
+        {
+            locations =
+                indexer.find_definition_for_implicit_receiver_call(&receiver, name, uri, shape);
+        }
+    }
+    Some(locations)
 }
 
 fn fallback_local_binding_hover<W: WorkspaceRead>(
