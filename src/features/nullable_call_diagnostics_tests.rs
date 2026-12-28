@@ -737,7 +737,7 @@ fn reassignment_ends_the_narrowing() {
 }
 
 #[test]
-fn narrowing_reads_precondition_arguments_and_initializers() {
+fn narrowing_reads_arguments_of_preconditions_in_initializers() {
     let narrowed = [
         "require(account != null) { \"missing\" }\naccount.load()",
         "check(account != null) { \"missing\" }\naccount.load()",
