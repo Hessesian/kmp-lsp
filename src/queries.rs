@@ -466,3 +466,4 @@ pub(crate) const KIND_BANG_BANG: &str = "!!";
 pub(crate) const KIND_COLON_COLON: &str = "::";
 pub(crate) const KIND_NOT_EQUAL: &str = "!=";
 pub(crate) const KIND_NOT_IDENTICAL: &str = "!==";
+pub(crate) const KIND_GETTER: &str = "getter";

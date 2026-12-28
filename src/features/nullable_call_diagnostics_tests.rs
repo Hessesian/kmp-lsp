@@ -735,3 +735,51 @@ fn reassignment_ends_the_narrowing() {
     let (uri, idx, src) = setup(&[("/a.kt", source)]);
     assert_eq!(run_diagnostics(&idx, &uri, &src).len(), 1);
 }
+
+#[test]
+fn narrowing_reads_precondition_arguments_and_initializers() {
+    let narrowed = [
+        "require(account != null) { \"missing\" }\naccount.load()",
+        "check(account != null) { \"missing\" }\naccount.load()",
+        "requireNotNull(value = account)\naccount.load()",
+        "val required = account!!\naccount.load()",
+        "val required = requireNotNull(account)\naccount.load()",
+        "if (account == null) return\naccount.value = null\naccount.load()",
+    ];
+    for body in narrowed {
+        assert!(flagged_in(body).is_empty(), "false error for:\n{body}");
+    }
+}
+
+#[test]
+fn narrowing_does_not_reach_another_binding() {
+    let flagged = [
+        "if (account != null) { fun nested(account: Account?) {\naccount.load() } }",
+        "if (account != null) { listOf<Account?>().forEach { account: Account? ->\naccount.load() } }",
+        "var current: Account? = account\nif (current == null) return else current = account\ncurrent.load()",
+        "fun require(condition: Boolean) {}\nrequire(account != null)\naccount.load()",
+    ];
+    for body in flagged {
+        assert_eq!(flagged_in(body).len(), 1, "missed error for:\n{body}");
+    }
+}
+
+#[test]
+fn only_stable_safe_called_paths_prove_their_receivers() {
+    let source = "class Value { fun load() {} }\n\
+                  class Account(var value: Value?) { fun load() {} }\n\
+                  val Account?.label: Value? get() = Value()\n\
+                  fun viaExtension(account: Account?) {\n\
+                  requireNotNull(account.label)\n\
+                  account.load()\n\
+                  }\n\
+                  fun viaMutable(account: Account?) {\n\
+                  if (account?.value != null) account.value.load()\n\
+                  }\n";
+    let (uri, idx, src) = setup(&[("/a.kt", source)]);
+    let lines: Vec<u32> = run_diagnostics(&idx, &uri, &src)
+        .iter()
+        .map(|diagnostic| diagnostic.range.start.line)
+        .collect();
+    assert_eq!(lines, vec![5, 8]);
+}
