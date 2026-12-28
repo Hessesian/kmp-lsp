@@ -859,13 +859,14 @@ fn user_operators_have_their_declared_return() {
         ("words + 1", class("kotlin", "Int")),
         ("low..high", class("app", "Span")),
         ("!flag", class("app", "Other")),
-        ("money + 1", None),
-        ("maybe + 1", None),
+        ("money + 1", class("app", "Money")),
+        ("money + money", class("app", "Other")),
+        ("money + mystery()", None),
     ];
     for (expression, expected) in cases {
         let caller = format!(
             "package app\n\
-             fun use(left: String, right: String, words: Text, low: Int, high: Int, flag: Flag, money: Money, maybe: Money?) {{\n\
+             fun use(left: String, right: String, words: Text, low: Int, high: Int, flag: Flag, money: Money) {{\n\
              \x20   val result = {expression}\n\
              \x20   result\n\
              }}\n"
@@ -1461,4 +1462,34 @@ fn overload_chains_are_typed_in_bounded_work() {
          }}\n"
     ));
     assert_eq!(fixture.local_class("got", 1), class("app", "Marker"));
+}
+
+#[test]
+fn an_applicable_member_operator_beats_an_extension() {
+    let fixture = Fixture::new(
+        "package app\n\
+         class Other\n\
+         class Money { operator fun plus(other: Int): Money = this }\n\
+         operator fun Money.plus(other: Int): Other = Other()\n\
+         fun show(money: Money) {\n\
+         \x20   val total = money + 1\n\
+         \x20   total\n\
+         }\n",
+    );
+    assert_eq!(fixture.local_class("total", 1), class("app", "Money"));
+}
+
+#[test]
+fn an_inapplicable_member_operator_leaves_the_extension() {
+    let fixture = Fixture::new(
+        "package app\n\
+         class Other\n\
+         class Money { operator fun plus(other: Money): Money = this }\n\
+         operator fun Money.plus(other: Int): Other = Other()\n\
+         fun show(money: Money) {\n\
+         \x20   val total = money + 1\n\
+         \x20   total\n\
+         }\n",
+    );
+    assert_eq!(fixture.local_class("total", 1), class("app", "Other"));
 }

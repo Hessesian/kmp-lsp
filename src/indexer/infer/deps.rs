@@ -174,9 +174,10 @@ thread_local! {
 pub(crate) struct MemberCall<'tree> {
     pub(crate) shape: CallShape,
     pub(crate) arguments: Vec<CallArgument<'tree>>,
-    /// The file the call is written in, when the lookup is keyed by the
-    /// receiver's declaring file: extensions in scope are the caller's.
-    pub(crate) use_site: Option<&'tree Url>,
+    /// Set for an operator, whose lookup is keyed by the receiver's declaring
+    /// file: the file the expression is in, which decides the extensions in
+    /// scope. An applicable member then wins over any of them.
+    pub(crate) operator_use_site: Option<&'tree Url>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]

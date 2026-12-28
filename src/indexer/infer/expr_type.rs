@@ -1400,7 +1400,7 @@ fn declared_operator_result<D: InferDeps>(
             .map(|right| CallArgument::of_type(None, Some(identified(right, deps))))
             .into_iter()
             .collect(),
-        use_site: Some(uri),
+        operator_use_site: Some(uri),
     };
     resolve_method_return_type_on(
         &lookup_name,

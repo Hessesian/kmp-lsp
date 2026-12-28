@@ -403,6 +403,7 @@ fn push_def_symbols(
                 kind,
                 SymbolKind::FUNCTION
                     | SymbolKind::METHOD
+                    | SymbolKind::OPERATOR
                     | SymbolKind::CONSTRUCTOR
                     | SymbolKind::CLASS
                     | SymbolKind::STRUCT

@@ -1742,14 +1742,18 @@ fn find_method_return_type_declared_scoped(
         class_scope,
         from_uri,
     } = scope;
-    let from_uri = call.and_then(|call| call.use_site).or(from_uri);
+    let operator_use_site = call.and_then(|call| call.operator_use_site);
+    let from_uri = operator_use_site.or(from_uri);
     let type_base = type_name.last_segment();
 
-    // Extension functions take precedence over member functions.
-    if let Some(declared) =
-        find_extension_fn_return_type_declared(indexer, type_base, method_name, from_uri)
-    {
-        return MemberReturn::Declared(declared);
+    let extension =
+        || find_extension_fn_return_type_declared(indexer, type_base, method_name, from_uri);
+    // Extension functions take precedence over member functions, except for
+    // operators, which follow Kotlin: an applicable member wins.
+    if operator_use_site.is_none() {
+        if let Some(declared) = extension() {
+            return MemberReturn::Declared(declared);
+        }
     }
 
     // Then member functions of the `type_base` that `class_scope` names: dozens
@@ -1757,11 +1761,17 @@ fn find_method_return_type_declared_scoped(
     let classes = reachable_workspace_class_candidates(indexer, type_base, class_scope);
     // The first class that declares the member decides, even when its
     // overloads leave the return open.
-    classes
+    let member = classes
         .iter()
         .map(|location| member_return_in_class(indexer, location, type_base, method_name, call))
-        .find(|found| !matches!(found, MemberReturn::NotDeclared))
-        .unwrap_or(MemberReturn::NotDeclared)
+        .find(|found| !matches!(found, MemberReturn::NotDeclared));
+    match member {
+        Some(found) => found,
+        None if operator_use_site.is_some() => {
+            extension().map_or(MemberReturn::NotDeclared, MemberReturn::Declared)
+        }
+        None => MemberReturn::NotDeclared,
+    }
 }
 
 /// The return the `method_name` overloads of the class at `location` agree on.
@@ -1798,7 +1808,11 @@ fn member_return_in_class(
         uri: &location.uri,
         class,
     };
-    let shaped = callable.fitting_shape(overloads, call);
+    let mut shaped = callable.fitting_shape(overloads, call);
+    // A member operator the operand can't be passed to leaves the extension.
+    if let Some(call) = call.filter(|call| call.operator_use_site.is_some()) {
+        shaped.retain(|symbol| callable.arguments_fit(symbol, call));
+    }
     let infer = |symbol| member_declared_return(indexer, &file_data, &location.uri, symbol);
     if let [only] = shaped[..] {
         return infer(only).map_or(MemberReturn::NotDeclared, MemberReturn::Declared);
