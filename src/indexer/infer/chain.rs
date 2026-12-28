@@ -495,6 +495,7 @@ pub(super) fn member_call_of<'tree, D: InferDeps>(
     MemberCall {
         shape: super::cst_lambda::call_shape_of(call_expr, bytes),
         arguments,
+        use_site: None,
     }
 }
 

@@ -1412,3 +1412,53 @@ fn a_trailing_lambda_rules_out_a_value_parameter() {
     );
     assert_eq!(fixture.local_class("got", 1), class("app", "A"));
 }
+
+#[test]
+fn an_operator_extension_is_looked_up_from_the_calling_file() {
+    let fixture = Fixture::beside(
+        &[
+            (
+                "/lib/Money.kt",
+                "package lib\nclass Money\nfun make(): Money = Money()\n",
+            ),
+            (
+                "/ops/Ops.kt",
+                "package ops\nimport lib.Money\nclass Total\n\
+                 operator fun Money.plus(other: Int): Total = Total()\n",
+            ),
+        ],
+        "package app\n\
+         import lib.make\nimport ops.plus\n\
+         fun show() {\n\
+         \x20   val total = make() + 1\n\
+         \x20   total\n\
+         }\n",
+    );
+    assert_eq!(fixture.local_class("total", 1), class("ops", "Total"));
+}
+
+/// Every overload's body calls the next overloaded function: inferring all of
+/// them doubles the work at each link.
+#[test]
+fn overload_chains_are_typed_in_bounded_work() {
+    let links: String = (0..24)
+        .map(|link| {
+            let next = link + 1;
+            format!(
+                "    fun step{link}(other: Chain, value: Int) = other.step{next}(other, value)\n\
+                 \x20   fun step{link}(other: Chain, value: String) = other.step{next}(other, value)\n"
+            )
+        })
+        .collect();
+    let fixture = Fixture::new(&format!(
+        "package app\nclass Marker\nclass Chain {{\n{links}\
+         \x20   fun step24(other: Chain, value: Int): Marker = Marker()\n\
+         \x20   fun step24(other: Chain, value: String): Marker = Marker()\n\
+         }}\n\
+         fun show(chain: Chain) {{\n\
+         \x20   val got = chain.step0(chain, 1)\n\
+         \x20   got\n\
+         }}\n"
+    ));
+    assert_eq!(fixture.local_class("got", 1), class("app", "Marker"));
+}

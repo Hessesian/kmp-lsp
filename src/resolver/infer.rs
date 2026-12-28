@@ -1742,6 +1742,7 @@ fn find_method_return_type_declared_scoped(
         class_scope,
         from_uri,
     } = scope;
+    let from_uri = call.and_then(|call| call.use_site).or(from_uri);
     let type_base = type_name.last_segment();
 
     // Extension functions take precedence over member functions.
@@ -1798,30 +1799,46 @@ fn member_return_in_class(
         class,
     };
     let shaped = callable.fitting_shape(overloads, call);
-    let returns: Vec<(&SymbolEntry, DeclaredReturn)> = shaped
+    let infer = |symbol| member_declared_return(indexer, &file_data, &location.uri, symbol);
+    if let [only] = shaped[..] {
+        return infer(only).map_or(MemberReturn::NotDeclared, MemberReturn::Declared);
+    }
+    // Several candidates: only what signatures say is compared, and a body is
+    // inferred only once the arguments leave one. Inferring every overload's
+    // body is exponential when bodies call overloads in turn.
+    let candidates: Vec<(&SymbolEntry, SignatureReturn)> = shaped
         .into_iter()
         .filter_map(|symbol| {
-            member_declared_return(indexer, &file_data, &location.uri, symbol)
-                .map(|declared| (symbol, declared))
+            signature_return(&file_data, &location.uri, symbol).map(|found| (symbol, found))
         })
         .collect();
-    if returns.is_empty() {
+    if candidates.is_empty() {
         return MemberReturn::NotDeclared;
     }
     // Arguments are typed only when the returns still disagree: typing one
     // can infer other members' bodies, so an agreeing set must never pay it.
-    if let Some(agreed) = callable.agreed_return(returns.iter()) {
+    if let Some(agreed) = callable.agreed_return(candidates.iter()) {
         return MemberReturn::Declared(agreed);
     }
     let Some(call) = call else {
         return MemberReturn::Ambiguous;
     };
-    let typed = returns
+    let typed: Vec<&(&SymbolEntry, SignatureReturn)> = candidates
         .iter()
-        .filter(|(symbol, _)| callable.arguments_fit(symbol, call));
-    callable
-        .agreed_return(typed)
-        .map_or(MemberReturn::Ambiguous, MemberReturn::Declared)
+        .filter(|(symbol, _)| callable.arguments_fit(symbol, call))
+        .collect();
+    let chosen = match typed[..] {
+        [(only, _)] => infer(only),
+        _ => callable.agreed_return(typed.into_iter()),
+    };
+    chosen.map_or(MemberReturn::Ambiguous, MemberReturn::Declared)
+}
+
+/// What a member function's signature alone says about its return.
+enum SignatureReturn {
+    Written(DeclaredReturn),
+    /// Only its expression body knows.
+    FromBody,
 }
 
 /// The overloads of one class's member, and what reads their parameters.
@@ -1836,11 +1853,16 @@ impl MemberOverloads<'_> {
     /// are none. One spelling in two files may name two classes.
     fn agreed_return<'item>(
         &self,
-        mut returns: impl Iterator<Item = &'item (&'item SymbolEntry, DeclaredReturn)>,
+        mut returns: impl Iterator<Item = &'item (&'item SymbolEntry, SignatureReturn)>,
     ) -> Option<DeclaredReturn> {
-        let (first_overload, first) = returns.next()?;
+        let (first_overload, SignatureReturn::Written(first)) = returns.next()? else {
+            return None;
+        };
         returns
             .all(|(overload, other)| {
+                let SignatureReturn::Written(other) = other else {
+                    return false;
+                };
                 let same_text =
                     other.type_name == first.type_name && other.nullability == first.nullability;
                 let same_file = other.declared_in == first.declared_in;
@@ -2044,6 +2066,38 @@ fn is_member_function(symbol: &SymbolEntry, method_name: &str, type_base: &str) 
     symbol.name == method_name && is_function && symbol.container.as_deref() == Some(type_base)
 }
 
+/// The return `symbol`'s signature gives without reading its body: the
+/// declared type, or `Unit` for a Kotlin block body. `None` for a non-Kotlin
+/// declaration with no readable type.
+fn signature_return(
+    file_data: &FileData,
+    uri: &Url,
+    symbol: &SymbolEntry,
+) -> Option<SignatureReturn> {
+    // Try detail first; fall back to source lines when detail is truncated.
+    let mut nullability = extract_return_nullability_from_detail(&symbol.detail);
+    let mut body_kind = None;
+    let written = extract_return_type_from_detail(&symbol.detail).or_else(|| {
+        let start_line = symbol.selection_start() as usize;
+        let full_signature = crate::indexer::collect_signature(&file_data.lines, start_line);
+        nullability = extract_return_nullability_from_detail(&full_signature);
+        body_kind = Some(signature_body_kind(&full_signature));
+        extract_return_type_from_detail(&full_signature)
+    });
+    let is_kotlin = crate::Language::from_path(uri.path()) == crate::Language::Kotlin;
+    let type_name = match written {
+        Some(type_name) => type_name,
+        None if !is_kotlin => return None,
+        None if body_kind == Some(SignatureBodyKind::BlockOrNone) => "Unit".to_owned(),
+        None => return Some(SignatureReturn::FromBody),
+    };
+    Some(SignatureReturn::Written(DeclaredReturn {
+        type_name,
+        declared_in: Some(uri.clone()),
+        nullability,
+    }))
+}
+
 /// The return type `symbol` declares, or its body's type, or `Unit`.
 fn member_declared_return(
     indexer: &Indexer,
@@ -2051,25 +2105,17 @@ fn member_declared_return(
     uri: &Url,
     symbol: &SymbolEntry,
 ) -> Option<DeclaredReturn> {
-    // Try detail first; fall back to source lines when detail is truncated.
-    let mut nullability = extract_return_nullability_from_detail(&symbol.detail);
-    let declared_type = extract_return_type_from_detail(&symbol.detail)
-        .or_else(|| {
-            // detail may be truncated (120 char limit) — try the source lines.
-            let start_line = symbol.selection_start() as usize;
-            let full_sig = crate::indexer::collect_signature(&file_data.lines, start_line);
-            nullability = extract_return_nullability_from_detail(&full_sig);
-            extract_return_type_from_detail(&full_sig)
-        })
-        .map(|type_name| (type_name, uri.clone()))
-        // No declared type at all: the body's type, or `Unit`.
-        .or_else(|| infer_undeclared_return_type(indexer, uri, symbol));
-    let (type_name, written_in) = declared_type?;
-    Some(DeclaredReturn {
-        type_name,
-        declared_in: Some(written_in),
-        nullability,
-    })
+    match signature_return(file_data, uri, symbol)? {
+        SignatureReturn::Written(declared) => Some(declared),
+        SignatureReturn::FromBody => {
+            let (type_name, written_in) = infer_undeclared_return_type(indexer, uri, symbol)?;
+            Some(DeclaredReturn {
+                type_name,
+                declared_in: Some(written_in),
+                nullability: extract_return_nullability_from_detail(&symbol.detail),
+            })
+        }
+    }
 }
 
 /// What a collected function `signature` says about the function's body.
