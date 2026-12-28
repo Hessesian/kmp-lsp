@@ -456,3 +456,13 @@ pub(crate) const KIND_MULTILINE_COMMENT: &str = "multiline_comment";
 /// are ordinary `simple_identifier`/`navigation_expression` nodes already
 /// covered elsewhere).
 pub(crate) const KIND_INTERPOLATED_IDENT: &str = "interpolated_identifier";
+pub(crate) const KIND_WHILE_STATEMENT: &str = "while_statement";
+pub(crate) const KIND_POSTFIX_EXPRESSION: &str = "postfix_expression";
+pub(crate) const KIND_EQUALITY_EXPRESSION: &str = "equality_expression";
+pub(crate) const KIND_ASSIGNMENT: &str = "assignment";
+pub(crate) const KIND_DIRECTLY_ASSIGNABLE_EXPRESSION: &str = "directly_assignable_expression";
+pub(crate) const KIND_BANG: &str = "!";
+pub(crate) const KIND_BANG_BANG: &str = "!!";
+pub(crate) const KIND_COLON_COLON: &str = "::";
+pub(crate) const KIND_NOT_EQUAL: &str = "!=";
+pub(crate) const KIND_NOT_IDENTICAL: &str = "!==";

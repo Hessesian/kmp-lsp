@@ -10,14 +10,17 @@ use std::rc::Rc;
 use tree_sitter::Node;
 
 use crate::node_ext::NodeExt;
-use crate::queries::{KIND_NAV_EXPR, KIND_SIMPLE_IDENT};
+use crate::queries::{
+    KIND_ASSIGNMENT, KIND_BANG, KIND_BANG_BANG, KIND_CALL_EXPR, KIND_CALL_SUFFIX, KIND_CHECK_EXPR,
+    KIND_COLON_COLON, KIND_CONJUNCTION_EXPR, KIND_CONTROL_STRUCTURE_BODY,
+    KIND_DIRECTLY_ASSIGNABLE_EXPRESSION, KIND_DISJUNCTION_EXPR, KIND_ELVIS_EXPR,
+    KIND_EQUALITY_EXPRESSION, KIND_IF_EXPR, KIND_JUMP_EXPR, KIND_KW_IS, KIND_KW_IS_NOT,
+    KIND_NAV_EXPR, KIND_NOT_EQUAL, KIND_NOT_IDENTICAL, KIND_NULLABLE_TYPE, KIND_NULL_LITERAL,
+    KIND_PARENTHESIZED_EXPR, KIND_POSTFIX_EXPRESSION, KIND_PREFIX_EXPR, KIND_PROP_DECL,
+    KIND_SIMPLE_IDENT, KIND_STATEMENTS, KIND_VALUE_ARG, KIND_VALUE_ARGS, KIND_VAR_DECL,
+    KIND_WHILE_STATEMENT,
+};
 use crate::util::MAX_CST_DESCENT_DEPTH;
-
-const KIND_STATEMENTS: &str = "statements";
-const KIND_BODY: &str = "control_structure_body";
-const KIND_CONJUNCTION: &str = "conjunction_expression";
-const KIND_DISJUNCTION: &str = "disjunction_expression";
-const KIND_ELVIS: &str = "elvis_expression";
 
 /// Paths such as `account` or `account.value` that are known to be non-null.
 type Proven = BTreeSet<String>;
@@ -74,7 +77,7 @@ impl Flow<'_> {
                     current = self.after(statement, current);
                 }
             }
-            "if_expression" => {
+            KIND_IF_EXPR => {
                 let condition = node.child_by_field_name("condition");
                 for child in children {
                     let holds = if Some(child) == node.child_by_field_name("consequence") {
@@ -87,19 +90,21 @@ impl Flow<'_> {
                     pending.push((child, extended(&proven, holds)));
                 }
             }
-            kind @ (KIND_CONJUNCTION | KIND_DISJUNCTION) => {
-                let right_runs_when = kind == KIND_CONJUNCTION;
+            kind @ (KIND_CONJUNCTION_EXPR | KIND_DISJUNCTION_EXPR) => {
+                let right_runs_when = kind == KIND_CONJUNCTION_EXPR;
                 if let [left, right] = children[..] {
                     let holds = self.proven_when(left, right_runs_when, 0);
                     pending.push((left, Rc::clone(&proven)));
                     pending.push((right, extended(&proven, Some(holds))));
                 }
             }
-            "while_statement" => {
-                let condition = children.iter().find(|child| child.kind() != KIND_BODY);
+            KIND_WHILE_STATEMENT => {
+                let condition = children
+                    .iter()
+                    .find(|child| child.kind() != KIND_CONTROL_STRUCTURE_BODY);
                 for child in &children {
                     let holds = condition
-                        .filter(|_| child.kind() == KIND_BODY)
+                        .filter(|_| child.kind() == KIND_CONTROL_STRUCTURE_BODY)
                         .map(|condition| self.proven_when(*condition, true, 0));
                     pending.push((*child, extended(&proven, holds)));
                 }
@@ -129,7 +134,7 @@ impl Flow<'_> {
     /// precondition call, `!!`, or an elvis whose fallback leaves the scope.
     fn proven_by(&self, statement: Node) -> Proven {
         match statement.kind() {
-            "if_expression" => {
+            KIND_IF_EXPR => {
                 let Some(condition) = statement.child_by_field_name("condition") else {
                     return Proven::new();
                 };
@@ -146,11 +151,11 @@ impl Flow<'_> {
                     Proven::new()
                 }
             }
-            "call_expression" => {
+            KIND_CALL_EXPR => {
                 let argument = statement
-                    .first_child_of_kind("call_suffix")
-                    .and_then(|suffix| suffix.first_child_of_kind("value_arguments"))
-                    .and_then(|arguments| arguments.first_child_of_kind("value_argument"))
+                    .first_child_of_kind(KIND_CALL_SUFFIX)
+                    .and_then(|suffix| suffix.first_child_of_kind(KIND_VALUE_ARGS))
+                    .and_then(|arguments| arguments.first_child_of_kind(KIND_VALUE_ARG))
                     .and_then(|argument| argument.named_child(0));
                 match (self.callee(statement), argument) {
                     (Some("require" | "check"), Some(condition)) => {
@@ -160,10 +165,10 @@ impl Flow<'_> {
                     _ => Proven::new(),
                 }
             }
-            "postfix_expression" => self.non_null(statement),
-            KIND_ELVIS => self.proven_by_elvis(statement),
-            "property_declaration" => statement
-                .first_child_of_kind(KIND_ELVIS)
+            KIND_POSTFIX_EXPRESSION => self.non_null(statement),
+            KIND_ELVIS_EXPR => self.proven_by_elvis(statement),
+            KIND_PROP_DECL => statement
+                .first_child_of_kind(KIND_ELVIS_EXPR)
                 .map(|elvis| self.proven_by_elvis(elvis))
                 .unwrap_or_default(),
             _ => Proven::new(),
@@ -194,40 +199,40 @@ impl Flow<'_> {
                 .unwrap_or_default()
         };
         match condition.kind() {
-            "parenthesized_expression" => recurse(operand(0), outcome),
-            "prefix_expression" if condition.child(0).is_some_and(|op| op.kind() == "!") => {
+            KIND_PARENTHESIZED_EXPR => recurse(operand(0), outcome),
+            KIND_PREFIX_EXPR if condition.child(0).is_some_and(|op| op.kind() == KIND_BANG) => {
                 recurse(operand(0), !outcome)
             }
-            kind @ (KIND_CONJUNCTION | KIND_DISJUNCTION) => {
+            kind @ (KIND_CONJUNCTION_EXPR | KIND_DISJUNCTION_EXPR) => {
                 let left = recurse(operand(0), outcome);
                 let right = recurse(operand(1), outcome);
                 // `a && b` being true, or `a || b` being false, fixes both sides;
                 // the other two outcomes prove only what either side would.
-                if (kind == KIND_CONJUNCTION) == outcome {
+                if (kind == KIND_CONJUNCTION_EXPR) == outcome {
                     left.union(&right).cloned().collect()
                 } else {
                     left.intersection(&right).cloned().collect()
                 }
             }
-            "equality_expression" => {
+            KIND_EQUALITY_EXPRESSION => {
                 let (Some(left), Some(operator), Some(right)) =
                     (condition.child(0), condition.child(1), condition.child(2))
                 else {
                     return Proven::new();
                 };
                 let value = match (left.kind(), right.kind()) {
-                    (_, "null_literal") => left,
-                    ("null_literal", _) => right,
+                    (_, KIND_NULL_LITERAL) => left,
+                    (KIND_NULL_LITERAL, _) => right,
                     _ => return Proven::new(),
                 };
-                let differs = matches!(operator.kind(), "!=" | "!==");
+                let differs = matches!(operator.kind(), KIND_NOT_EQUAL | KIND_NOT_IDENTICAL);
                 if differs == outcome {
                     self.non_null(value)
                 } else {
                     Proven::new()
                 }
             }
-            "check_expression" => {
+            KIND_CHECK_EXPR => {
                 // `!is` parses as two tokens, `!` then `is`.
                 let mut cursor = condition.walk();
                 let operators: Vec<&str> = condition
@@ -236,11 +241,11 @@ impl Flow<'_> {
                     .map(|child| child.kind())
                     .collect();
                 let negated = match operators[..] {
-                    ["is"] => false,
-                    ["!", "is"] | ["!is"] => true,
+                    [KIND_KW_IS] => false,
+                    [KIND_BANG, KIND_KW_IS] | [KIND_KW_IS_NOT] => true,
                     _ => return Proven::new(),
                 };
-                let checks_nullable = condition.first_child_of_kind("nullable_type").is_some();
+                let checks_nullable = condition.first_child_of_kind(KIND_NULLABLE_TYPE).is_some();
                 match operand(0) {
                     Some(value) if !checks_nullable && negated != outcome => self.non_null(value),
                     _ => Proven::new(),
@@ -275,15 +280,15 @@ impl Flow<'_> {
                 KIND_NAV_EXPR => {
                     let count = current.named_child_count() as u32;
                     let suffix = current.named_child(count.checked_sub(1)?)?;
-                    if suffix.child(0)?.kind() == "::" {
+                    if suffix.child(0)?.kind() == KIND_COLON_COLON {
                         return None;
                     }
                     let member = suffix.first_child_of_kind(KIND_SIMPLE_IDENT)?;
                     segments.push(member.utf8_text(self.bytes).ok()?);
                     current = current.named_child(0)?;
                 }
-                "parenthesized_expression" => current = current.named_child(0)?,
-                "postfix_expression" if current.child(1)?.kind() == "!!" => {
+                KIND_PARENTHESIZED_EXPR => current = current.named_child(0)?,
+                KIND_POSTFIX_EXPRESSION if current.child(1)?.kind() == KIND_BANG_BANG => {
                     current = current.child(0)?;
                 }
                 _ => return None,
@@ -303,7 +308,10 @@ impl Flow<'_> {
     /// Whether control never continues past `branch`.
     fn leaves_scope(&self, branch: Node) -> bool {
         let mut current = branch;
-        while matches!(current.kind(), KIND_BODY | KIND_STATEMENTS) {
+        while matches!(
+            current.kind(),
+            KIND_CONTROL_STRUCTURE_BODY | KIND_STATEMENTS
+        ) {
             let count = current.named_child_count() as u32;
             let Some(last) = count
                 .checked_sub(1)
@@ -314,8 +322,8 @@ impl Flow<'_> {
             current = last;
         }
         match current.kind() {
-            "jump_expression" => true,
-            "call_expression" => matches!(self.callee(current), Some("error" | "TODO")),
+            KIND_JUMP_EXPR => true,
+            KIND_CALL_EXPR => matches!(self.callee(current), Some("error" | "TODO")),
             _ => false,
         }
     }
@@ -324,10 +332,10 @@ impl Flow<'_> {
     fn reassigned_in(&self, statement: Node) -> HashSet<String> {
         crate::indexer::walk::descendants(statement)
             .filter_map(|node| match node.kind() {
-                "assignment" => node
-                    .first_child_of_kind("directly_assignable_expression")?
+                KIND_ASSIGNMENT => node
+                    .first_child_of_kind(KIND_DIRECTLY_ASSIGNABLE_EXPRESSION)?
                     .named_child(0),
-                "variable_declaration" => node.first_child_of_kind(KIND_SIMPLE_IDENT),
+                KIND_VAR_DECL => node.first_child_of_kind(KIND_SIMPLE_IDENT),
                 _ => None,
             })
             .filter_map(|target| self.path(target))
