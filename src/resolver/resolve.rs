@@ -250,15 +250,23 @@ pub(crate) fn resolve_callee_definition(
     resolve_chain(indexer, name, uri, ResolveIo::Full, true, Some(shape), None)
 }
 
-/// Whether `location` is a synthetic data-class `copy` of its indexed file.
+/// Whether `location` declares only a synthetic data-class `copy`.
 fn is_synthesized_data_class_copy_at(indexer: &Indexer, location: &Location) -> bool {
     let Some(file_data) = indexer.files.get(location.uri.as_str()) else {
         return false;
     };
-    file_data.symbols.iter().any(|symbol| {
-        symbol.selection_range == location.range
-            && crate::parser::is_synthesized_data_class_copy(symbol, &file_data.symbols)
-    })
+    let mut declared_here = file_data
+        .symbols
+        .iter()
+        .filter(|symbol| {
+            symbol.name == crate::parser::DATA_CLASS_COPY
+                && symbol.selection_range == location.range
+        })
+        .peekable();
+    // A class named `copy` shares the location and is a real declaration.
+    declared_here.peek().is_some()
+        && declared_here
+            .all(|symbol| crate::parser::is_synthesized_data_class_copy(symbol, &file_data.symbols))
 }
 
 /// The single prioritised resolution chain, parameterised by IO policy.

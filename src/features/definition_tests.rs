@@ -615,3 +615,14 @@ async fn goto_definition_bare_copy_in_a_one_line_data_class_finds_the_class() {
                data class State(val a: Int) { fun next() = copy() }\n";
     assert_eq!(copy_definition_lines(src, 1, "= copy").await, vec![1]);
 }
+
+/// A data class itself named `copy` shares its location with the synthetic
+/// member; the class must stay reachable by name.
+#[tokio::test]
+async fn goto_definition_reaches_a_data_class_named_copy() {
+    let src = "data class copy(val value: Int)\n\
+               fun make(): copy = TODO()\n";
+    let mut lines = copy_definition_lines(src, 1, ": copy").await;
+    lines.dedup();
+    assert_eq!(lines, vec![0]);
+}
