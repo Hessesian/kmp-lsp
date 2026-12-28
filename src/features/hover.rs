@@ -5,6 +5,7 @@
 //! `build_subst_map`) depends on `IndexRead`, and `WorkspaceRead: IndexRead`.
 //! Migrating these to the new traits is tracked as part of F5 cleanup.
 
+use crate::resolver::identity::{classify_cursor, resolve_identity, NavigationSource};
 use tower_lsp::lsp_types::{
     Hover, HoverContents, Location, MarkupContent, MarkupKind, Position, Url,
 };
@@ -255,7 +256,17 @@ fn call_callee_hover<W: WorkspaceRead>(
 ) -> Option<Option<Hover>> {
     let indexer = workspace.as_indexer()?;
     let shape = crate::features::definition::call_shape_at_callee(indexer, uri, position)?;
-    let mut locations = indexer.find_definition_for_call(&ctx.word, uri, shape);
+    // A bare `copy` is picked by its receiver, never by name.
+    let mut locations = if ctx.word == crate::parser::DATA_CLASS_COPY {
+        classify_cursor(indexer, uri, position)
+            .map(|symbol| match resolve_identity(&symbol, indexer, uri) {
+                NavigationSource::CstResolved(definitions)
+                | NavigationSource::NameScan(definitions) => definitions.0,
+            })
+            .unwrap_or_default()
+    } else {
+        indexer.find_definition_for_call(&ctx.word, uri, shape)
+    };
     if locations.is_empty() {
         // Same reasoning as goto-definition: a bare call inside an extension
         // function's own body may target a same-named member/extension of

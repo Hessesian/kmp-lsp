@@ -546,3 +546,45 @@ async fn goto_definition_copy_on_outer_class_does_not_reach_nested_data_class_co
         "Screen has no copy of its own, got {lines:?}"
     );
 }
+
+#[tokio::test]
+async fn goto_definition_local_copy_function_shadows_the_implicit_receiver() {
+    let src = format!(
+        "{DATA_CLASS_COPY_DECOYS}fun render(state: TopLevel) {{\n\
+             fun copy(a: Int) = a\n\
+             with(state) {{ copy(1) }}\n\
+         }}\n"
+    );
+    assert_eq!(copy_definition_lines(&src, 8, "{ copy").await, vec![7]);
+}
+
+/// The expected type of an enclosing argument is not the implicit receiver.
+#[tokio::test]
+async fn goto_definition_bare_copy_as_argument_still_uses_the_enclosing_class() {
+    let src = "interface Payload\n\
+               fun consume(payload: Payload) {}\n\
+               data class State(val a: Int) : Payload {\n\
+                   fun send() = consume(copy())\n\
+               }\n";
+    assert_eq!(copy_definition_lines(src, 3, "(copy").await, vec![2]);
+}
+
+#[tokio::test]
+async fn goto_definition_bare_copy_reaches_the_outer_receiver_that_has_it() {
+    let src = format!(
+        "{DATA_CLASS_COPY_DECOYS}class Plain\n\
+         fun render(state: TopLevel, other: Plain) = with(state) {{\n\
+             with(other) {{ copy(a = 1) }}\n\
+         }}\n"
+    );
+    assert_eq!(copy_definition_lines(&src, 8, "{ copy").await, vec![5]);
+}
+
+#[tokio::test]
+async fn goto_definition_unqualified_copy_reference_lands_on_enclosing_class() {
+    let src = "data class Args(val a: Int)\n\
+               data class State(val a: Int) {\n\
+                   fun copier() = ::copy\n\
+               }\n";
+    assert_eq!(copy_definition_lines(src, 2, "::copy").await, vec![1]);
+}

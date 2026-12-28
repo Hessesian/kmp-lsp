@@ -186,18 +186,4 @@ impl<'a, D: InferDeps> CstQuery<'a, D> {
     pub(crate) fn all_this_receivers(&self) -> Vec<String> {
         cst_lambda::all_this_receivers_at(self.node, self.doc, self.deps, self.uri)
     }
-
-    /// The receiver an implicit-receiver call at the bound node is made on —
-    /// the type an unlabelled `this` would have here.
-    pub(crate) fn implicit_receiver_type(&self) -> Resolution<ResolvedType> {
-        match crate::indexer::infer::expr_type::infer_implicit_receiver_type(
-            self.node,
-            &self.doc.bytes,
-            self.deps,
-            self.uri,
-        ) {
-            Some(resolved) => Resolution::Resolved(resolved),
-            None => Resolution::Unresolved,
-        }
-    }
 }
