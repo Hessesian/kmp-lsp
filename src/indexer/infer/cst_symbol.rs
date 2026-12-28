@@ -13,8 +13,8 @@ use crate::indexer::{CallShape, CstQuery, Indexer, Resolution, ResolvedType};
 use crate::node_ext::is_named_argument_label;
 use crate::node_ext::NodeExt;
 use crate::queries::{
-    KIND_ANONYMOUS_INITIALIZER, KIND_BINDING_PATTERN_KIND, KIND_CALL_EXPR, KIND_CATCH_BLOCK,
-    KIND_CLASS_BODY, KIND_CLASS_DECL, KIND_CLASS_PARAM, KIND_COMPANION_OBJ,
+    KIND_ANONYMOUS_INITIALIZER, KIND_BINDING_PATTERN_KIND, KIND_CALLABLE_REF, KIND_CALL_EXPR,
+    KIND_CATCH_BLOCK, KIND_CLASS_BODY, KIND_CLASS_DECL, KIND_CLASS_PARAM, KIND_COMPANION_OBJ,
     KIND_CONTROL_STRUCTURE_BODY, KIND_ENUM_CLASS_BODY, KIND_ENUM_ENTRY, KIND_EQ,
     KIND_FINALLY_BLOCK, KIND_FOR_STMT, KIND_FUN_DECL, KIND_FUN_VALUE_PARAMS, KIND_IDENTIFIER,
     KIND_IMPORT_HEADER, KIND_KW_IS, KIND_LAMBDA_LIT, KIND_LAMBDA_PARAMS, KIND_MULTI_VAR_DECL,
@@ -27,7 +27,10 @@ use crate::queries::{
 use crate::types::CursorPos;
 use tower_lsp::lsp_types::{Location, Position, Url};
 
+use super::cst_lambda::{this_lambda_ancestor_ctxs, ThisLambdaCtx};
 use super::speculative::ResolutionDoc;
+use crate::indexer::ExtensionThis;
+use crate::kotlin_type::TypeScope;
 
 pub(crate) fn is_declaration_site(node: Node<'_>) -> bool {
     node.parent()
@@ -276,13 +279,7 @@ pub(crate) fn classify_symbol_with(
             else {
                 return None;
             };
-            // The inferred type is as-written (`Box<out Texts>`, `User?`);
-            // the known-type gate wants the type's own name, not its type
-            // arguments or nullability; a qualified name is validated where
-            // it was written.
-            let type_path = resolved.type_path();
-            names_a_known_type(indexer, &type_path, resolved.resolution_scope(uri))
-                .then_some(resolved)
+            known_receiver_type(resolved, indexer, uri, &names_a_known_type)
         });
         return Some(SymbolAtCursor {
             name,
@@ -303,14 +300,111 @@ pub(crate) fn classify_symbol_with(
     });
     let is_call = bare_call_expr.is_some();
     let shape = bare_call_expr.map(|expr| super::cst_lambda::call_shape_of(expr, &doc.bytes));
+    // A bare `copy(...)` or `::copy` means a data class's synthetic member on
+    // an implicit receiver, unless a local function or binding takes the name.
+    let is_callable_reference = node.parent().is_some_and(|parent| {
+        parent.kind() == KIND_CALLABLE_REF && parent.named_child_count() == 1
+    });
+    let is_implicit_copy = name == crate::parser::DATA_CLASS_COPY
+        && (is_call || is_callable_reference)
+        && !has_local_function(node, &doc.bytes, &name)
+        && matches!(local_binding_at(node, &doc.bytes), LocalBinding::NotLocal);
+    let receiver_type = is_implicit_copy
+        .then(|| {
+            implicit_receivers(node, doc, indexer, uri)
+                .into_iter()
+                // An unknown receiver may have the member itself, so
+                // nothing outside it is considered.
+                .map_while(|receiver| {
+                    known_receiver_type(receiver, indexer, uri, &names_a_known_type)
+                })
+                // The nearest receiver that has the member wins.
+                .find(|receiver| !indexer.find_member_of_type(&name, receiver, uri).is_empty())
+        })
+        .flatten();
     Some(SymbolAtCursor {
         name,
         role: SymbolRole::Reference {
-            receiver_type: None,
+            receiver_type,
             is_call,
             shape,
         },
     })
+}
+
+/// `resolved`, kept only when it names a type the index knows. The type is
+/// as-written (`Box<out Texts>`, `User?`); the gate checks its own name,
+/// validated where it was written.
+fn known_receiver_type(
+    resolved: ResolvedType,
+    indexer: &Indexer,
+    uri: &Url,
+    names_a_known_type: &impl Fn(&Indexer, &str, &Url) -> bool,
+) -> Option<ResolvedType> {
+    let type_path = resolved.type_path();
+    names_a_known_type(indexer, &type_path, resolved.resolution_scope(uri)).then_some(resolved)
+}
+
+/// The receivers an implicit-receiver call at `node` could be made on, nearest
+/// first: receiver lambdas, then the extension receiver or enclosing class. A
+/// receiver lambda that can't be typed ends the list, so nothing outside it is
+/// guessed.
+fn implicit_receivers(
+    node: Node<'_>,
+    doc: &crate::indexer::live_tree::LiveDoc,
+    indexer: &Indexer,
+    uri: &Url,
+) -> Vec<ResolvedType> {
+    let lower = |type_text: &str| {
+        let scope = TypeScope {
+            file: uri,
+            type_parameters: &[],
+        };
+        ResolvedType::from_declaration_text(type_text, &scope)
+    };
+    let mut receivers = Vec::new();
+    for context in this_lambda_ancestor_ctxs(node, doc, indexer, uri) {
+        match context {
+            ThisLambdaCtx::Resolved(receiver) => receivers.push(lower(&receiver)),
+            ThisLambdaCtx::Receiver => return receivers,
+            ThisLambdaCtx::NotReceiver => {}
+        }
+    }
+    let start = node.start_position();
+    let column = crate::text_utils::ts_byte_col_to_utf16(&doc.bytes, &[], start.row, start.column);
+    let position = Position::new(start.row as u32, column as u32);
+    let outer = match indexer.extension_this_at(uri, position) {
+        ExtensionThis::Receiver(receiver) => Some(receiver),
+        ExtensionThis::TypeParameter => None,
+        ExtensionThis::NotInExtension => enclosing_class_name(node, &doc.bytes),
+    };
+    receivers.extend(outer.map(|receiver| lower(&receiver)));
+    receivers
+}
+
+/// The name of the innermost class or object around `node`.
+fn enclosing_class_name(node: Node<'_>, bytes: &[u8]) -> Option<String> {
+    std::iter::successors(node.parent(), |ancestor| ancestor.parent())
+        .find(|ancestor| matches!(ancestor.kind(), KIND_CLASS_DECL | KIND_OBJECT_DECL))
+        .and_then(|class| class.extract_type_name(bytes))
+}
+
+/// Whether a function named `name` declared in an enclosing block is visible at
+/// `node`. Kotlin picks such a local over any implicit receiver's member.
+fn has_local_function(node: Node<'_>, bytes: &[u8], name: &str) -> bool {
+    std::iter::successors(node.parent(), |ancestor| ancestor.parent())
+        .filter(|ancestor| ancestor.kind() == KIND_STATEMENTS)
+        .any(|block| {
+            block
+                .children_of_kind(KIND_FUN_DECL)
+                .into_iter()
+                .filter(|function| function.start_byte() < node.start_byte())
+                .any(|function| {
+                    function
+                        .first_child_of_kind(KIND_SIMPLE_IDENT)
+                        .is_some_and(|identifier| identifier.utf8_text(bytes) == Ok(name))
+                })
+        })
 }
 
 /// For the local variable / lambda-parameter the cursor is on (either its

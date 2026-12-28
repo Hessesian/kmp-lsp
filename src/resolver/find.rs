@@ -2,6 +2,7 @@ use std::sync::Arc;
 use tower_lsp::lsp_types::{Location, Url};
 
 use crate::indexer::Indexer;
+use crate::types::SymbolEntry;
 
 use super::container::range_encloses;
 use super::ensure_file_data;
@@ -168,6 +169,21 @@ pub(crate) fn find_name_in_uri_after_line(
     vec![]
 }
 
+/// Whether `symbol` lies inside `container_symbol`'s declaration range as one
+/// of its members. A nested data class's synthetic `copy` reuses that nested
+/// class's range, so range containment alone would make it a member of every
+/// enclosing class too; it belongs to its own class only (matched by its
+/// `container` field instead).
+fn encloses_member(
+    container_symbol: &SymbolEntry,
+    symbol: &SymbolEntry,
+    file_symbols: &[SymbolEntry],
+) -> bool {
+    symbol.range != container_symbol.range
+        && range_encloses(container_symbol.range, symbol.range)
+        && !crate::parser::is_synthesized_data_class_copy(symbol, file_symbols)
+}
+
 /// Find `name` declared within `container`'s own body via exact
 /// range-containment, falling back to `find_name_in_uri_after_line` when
 /// `container`'s own symbol entry can't be located, or when it's located but
@@ -188,9 +204,7 @@ pub(crate) fn find_name_scoped_to_container(
     let contained = container_symbol
         .and_then(|container_symbol| {
             file_data.symbols.iter().find(|symbol| {
-                symbol.name == name
-                    && symbol.range != container_symbol.range
-                    && range_encloses(container_symbol.range, symbol.range)
+                symbol.name == name && encloses_member(container_symbol, symbol, &file_data.symbols)
             })
         })
         .map(|found| Location {
@@ -284,9 +298,7 @@ pub(crate) fn find_all_names_scoped_to_container(
         .symbols
         .iter()
         .filter(|symbol| {
-            symbol.name == name
-                && symbol.range != container_symbol.range
-                && range_encloses(container_symbol.range, symbol.range)
+            symbol.name == name && encloses_member(container_symbol, symbol, &file_data.symbols)
         })
         .map(|found| Location {
             uri: container.uri.clone(),

@@ -250,6 +250,25 @@ pub(crate) fn resolve_callee_definition(
     resolve_chain(indexer, name, uri, ResolveIo::Full, true, Some(shape), None)
 }
 
+/// Whether `location` declares only a synthetic data-class `copy`.
+fn is_synthesized_data_class_copy_at(indexer: &Indexer, location: &Location) -> bool {
+    let Some(file_data) = indexer.files.get(location.uri.as_str()) else {
+        return false;
+    };
+    let mut declared_here = file_data
+        .symbols
+        .iter()
+        .filter(|symbol| {
+            symbol.name == crate::parser::DATA_CLASS_COPY
+                && symbol.selection_range == location.range
+        })
+        .peekable();
+    // A class named `copy` shares the location and is a real declaration.
+    declared_here.peek().is_some()
+        && declared_here
+            .all(|symbol| crate::parser::is_synthesized_data_class_copy(symbol, &file_data.symbols))
+}
+
 /// The single prioritised resolution chain, parameterised by IO policy.
 ///
 /// `resolve_symbol_with_io` (`Full`/`IndexOnly`), `resolve_symbol_no_rg` (`NoRg`)
@@ -299,7 +318,15 @@ fn resolve_chain(
     }
 
     // 1 ── local (indexed symbols) ────────────────────────────────────────────
-    let local = resolve_local(indexer, name, from_uri, shape);
+    // A by-name hit on a synthetic data-class `copy` is just whichever data
+    // class a step happened to scan first: only a typed receiver can pick one
+    // (`find_member_of_type`), so the by-name steps never yield it.
+    let is_bare_name_reachable = |location: &Location| {
+        name != crate::parser::DATA_CLASS_COPY
+            || !is_synthesized_data_class_copy_at(indexer, location)
+    };
+    let mut local = resolve_local(indexer, name, from_uri, shape);
+    local.retain(is_bare_name_reachable);
     if !local.is_empty() {
         return local;
     }
@@ -351,7 +378,8 @@ fn resolve_chain(
     }
 
     // 3 ── same package ───────────────────────────────────────────────────────
-    let same_pkg = resolve_same_package(indexer, name, from_uri);
+    let mut same_pkg = resolve_same_package(indexer, name, from_uri);
+    same_pkg.retain(is_bare_name_reachable);
     if !same_pkg.is_empty() {
         return same_pkg;
     }
@@ -359,14 +387,16 @@ fn resolve_chain(
     // 4 ── star imports ───────────────────────────────────────────────────────
     if star_rg {
         // Indexed-package scan, then `rg` scoped to the package dir for unindexed files.
-        let star = resolve_star_imports(indexer, name, from_uri);
+        let mut star = resolve_star_imports(indexer, name, from_uri);
+        star.retain(is_bare_name_reachable);
         if !star.is_empty() {
             return star;
         }
     } else {
         // Index-only scan (no rg fallback for unindexed files).
         let star_pkgs = star_import_packages(indexer, from_uri);
-        if let Some(loc) = find_in_star_imports(indexer, name, &star_pkgs) {
+        let star = find_in_star_imports(indexer, name, &star_pkgs).filter(is_bare_name_reachable);
+        if let Some(loc) = star {
             return vec![loc];
         }
     }
@@ -439,7 +469,8 @@ fn resolve_chain(
         // same-name workspace declaration (e.g. a differently-shaped local
         // overload) must not win here just because it's the sole candidate
         // this index lookup happens to return.
-        let jar_tail_candidates = indexer.lookup_definitions(name);
+        let mut jar_tail_candidates = indexer.lookup_definitions(name);
+        jar_tail_candidates.retain(is_bare_name_reachable);
         let jar_tail_candidates = match shape {
             Some(shape) => jar_tail_candidates
                 .into_iter()
@@ -490,7 +521,7 @@ fn resolve_chain(
             indexer
                 .lookup_definitions(name)
                 .into_iter()
-                .next()
+                .find(is_bare_name_reachable)
                 .map(|loc| vec![loc])
                 .unwrap_or_default()
         }
@@ -500,7 +531,9 @@ fn resolve_chain(
             if !platform_equivalent.is_empty() {
                 return platform_equivalent;
             }
-            ambiguity_safe_tail_with_denylist(indexer, from_uri, indexer.lookup_definitions(name))
+            let mut candidates = indexer.lookup_definitions(name);
+            candidates.retain(is_bare_name_reachable);
+            ambiguity_safe_tail_with_denylist(indexer, from_uri, candidates)
         }
         ResolveIo::HierarchyAmbiguitySafe => {
             let platform_equivalent =
@@ -508,10 +541,12 @@ fn resolve_chain(
             if !platform_equivalent.is_empty() {
                 return platform_equivalent;
             }
+            let mut candidates = indexer.lookup_definitions(name);
+            candidates.retain(is_bare_name_reachable);
             ambiguity_safe_tail_with_denylist(
                 indexer,
                 hierarchy_walk_origin_uri.unwrap_or(from_uri),
-                indexer.lookup_definitions(name),
+                candidates,
             )
         }
     }

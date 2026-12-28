@@ -519,7 +519,7 @@ pub(super) fn cst_lambda_scopes(
 /// shape. Lambda nesting in real Kotlin code is shallow (rarely >3-4 levels),
 /// so the extra `lambda_this_ctx` calls on ancestors past the first match are
 /// cheap.
-fn this_lambda_ancestor_ctxs(
+pub(crate) fn this_lambda_ancestor_ctxs(
     start_node: tree_sitter::Node<'_>,
     doc: &crate::indexer::live_tree::LiveDoc,
     deps: &impl InferDeps,

@@ -212,7 +212,7 @@ impl Indexer {
 
     /// What `this` is at `position` when an extension function or property
     /// encloses it.
-    fn extension_this_at(&self, uri: &Url, position: Position) -> ExtensionThis {
+    pub(crate) fn extension_this_at(&self, uri: &Url, position: Position) -> ExtensionThis {
         let Some(doc) = self.live_doc_or_parse(uri) else {
             return ExtensionThis::NotInExtension;
         };
@@ -786,7 +786,7 @@ fn callee_to_qualifier(full_callee: &str) -> Option<String> {
 mod scope_tests;
 
 /// What `this` is inside an extension function or property body.
-enum ExtensionThis {
+pub(crate) enum ExtensionThis {
     /// The declared receiver type, as written.
     Receiver(String),
     /// The receiver is the declaration's own type parameter (`fun <T> T.show()`):

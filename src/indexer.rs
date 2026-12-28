@@ -111,6 +111,7 @@ pub(crate) use lookup::apply_type_subst;
 mod scope;
 pub(crate) use scope::find_enclosing_call_name;
 pub(crate) use scope::last_ident_in;
+pub(crate) use scope::ExtensionThis;
 
 pub(crate) mod live_tree;
 pub(crate) use live_tree::LiveDoc;

@@ -347,3 +347,282 @@ async fn goto_definition_prefers_supertype_extension_over_wrong_arity_concrete_m
          String) on line 1, not Derived's own 0-arg act() on line 3, got: {loc:?}"
     );
 }
+
+/// Goto-definition on `copy` at `line`/`needle` in `src` (one file), as the
+/// list of resolved start lines (empty when unresolved).
+async fn copy_definition_lines(src: &str, line: usize, needle: &str) -> Vec<u32> {
+    let idx = Indexer::new();
+    let uri = Url::parse("file:///t/Screen.kt").unwrap();
+    idx.index_content(&uri, src);
+    idx.store_live_tree(&uri, src);
+    let col = src.lines().nth(line).unwrap().find(needle).unwrap() + needle.len() - "copy".len();
+    let position = Position::new(line as u32, col as u32);
+    let ctx = CursorContext::build(&idx, &uri, position).unwrap();
+    match find_definition(&ctx, &idx, &uri, position).await {
+        Some(GotoDefinitionResponse::Scalar(location)) => vec![location.range.start.line],
+        Some(GotoDefinitionResponse::Array(locations)) => locations
+            .iter()
+            .map(|location| location.range.start.line)
+            .collect(),
+        Some(GotoDefinitionResponse::Link(links)) => links
+            .iter()
+            .map(|link| link.target_range.start.line)
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Decoy layout from the reported bug: several data classes with identical
+/// component names share one file, so a by-name pick of "some data class's
+/// synthetic `copy`" lands on the wrong class. Line 2 is `State`.
+const DATA_CLASS_COPY_DECOYS: &str = "class Screen {\n\
+    data class Args(val a: Int)\n\
+    data class State(val a: Int)\n\
+    data class Other(val a: Int)\n\
+}\n\
+data class TopLevel(val a: Int)\n";
+
+/// Where the function value's return type is known (`() -> Screen.State`),
+/// `copy` lands on `State`; where call-of-a-function-value typing is not
+/// available, it stays unresolved. Either way it never lands on a decoy.
+#[tokio::test]
+async fn goto_definition_copy_on_function_value_call_never_lands_on_a_decoy_data_class() {
+    let src = format!(
+        "{DATA_CLASS_COPY_DECOYS}fun render(state: () -> Screen.State) {{\n\
+             val next = state().copy(a = 1)\n\
+         }}\n"
+    );
+    let lines = copy_definition_lines(&src, 7, "state().copy").await;
+    assert!(
+        lines.iter().all(|line| *line == 2),
+        "only State's copy (line 2) may be a target, got {lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn goto_definition_copy_on_local_lands_on_receiver_data_class() {
+    let src = format!(
+        "{DATA_CLASS_COPY_DECOYS}fun render(state: Screen.State) {{\n\
+             val current = state\n\
+             val next = current.copy(a = 1)\n\
+         }}\n"
+    );
+    assert_eq!(
+        copy_definition_lines(&src, 8, "current.copy").await,
+        vec![2]
+    );
+}
+
+#[tokio::test]
+async fn goto_definition_copy_on_this_property_lands_on_receiver_data_class() {
+    let src = format!(
+        "{DATA_CLASS_COPY_DECOYS}class Holder(val state: Screen.State) {{\n\
+             fun next() = this.state.copy(a = 1)\n\
+         }}\n"
+    );
+    assert_eq!(copy_definition_lines(&src, 7, "state.copy").await, vec![2]);
+}
+
+#[tokio::test]
+async fn goto_definition_copy_on_unknown_receiver_does_not_guess_a_data_class() {
+    let src = format!(
+        "{DATA_CLASS_COPY_DECOYS}fun render(state: () -> Missing) {{\n\
+             val next = state().copy(a = 1)\n\
+         }}\n"
+    );
+    let lines = copy_definition_lines(&src, 7, "state().copy").await;
+    assert!(
+        lines.is_empty(),
+        "an unresolvable receiver must not land on an arbitrary data class, got {lines:?}"
+    );
+}
+
+/// The reported shape: a reducer lambda whose receiver is the state
+/// (`setState { copy(a = 1) }`). The bare `copy` is called on the lambda's
+/// implicit receiver; a by-name scan found every same-file data class's
+/// synthetic `copy` and the first one (a nested `Args`) won.
+#[tokio::test]
+async fn goto_definition_bare_copy_in_receiver_lambda_lands_on_receiver_data_class() {
+    let src = format!(
+        "{DATA_CLASS_COPY_DECOYS}data class Inner(val b: Int)\n\
+         data class UiState(val a: Int, val inner: Inner)\n\
+         class ScreenModel {{\n\
+             data class Args(val a: Int)\n\
+             fun setState(reduce: UiState.() -> UiState) {{}}\n\
+             fun reset() {{ setState {{ copy(a = 1) }} }}\n\
+             fun nest() {{ setState {{ copy(inner = inner.copy(b = 2)) }} }}\n\
+         }}\n"
+    );
+    assert_eq!(copy_definition_lines(&src, 11, "{ copy").await, vec![7]);
+    assert_eq!(copy_definition_lines(&src, 12, "{ copy").await, vec![7]);
+    assert_eq!(copy_definition_lines(&src, 12, "inner.copy").await, vec![6]);
+}
+
+#[tokio::test]
+async fn goto_definition_bare_copy_in_with_lambda_lands_on_receiver_data_class() {
+    let src = format!(
+        "{DATA_CLASS_COPY_DECOYS}fun render(state: TopLevel) = with(state) {{ copy(a = 1) }}\n"
+    );
+    assert_eq!(copy_definition_lines(&src, 6, "{ copy").await, vec![5]);
+}
+
+/// Inside a data class's own body the implicit receiver is that class.
+#[tokio::test]
+async fn goto_definition_bare_copy_in_data_class_body_lands_on_enclosing_class() {
+    let src = "data class Args(val a: Int)\n\
+               class Screen {\n\
+                   data class State(val a: Int) {\n\
+                       fun bump() = copy(a = a + 1)\n\
+                   }\n\
+                   data class Other(val a: Int)\n\
+               }\n";
+    assert_eq!(copy_definition_lines(src, 3, "= copy").await, vec![2]);
+}
+
+/// A receiver lambda whose receiver can't be typed must not fall back to an
+/// arbitrary data class's `copy` by name.
+#[tokio::test]
+async fn goto_definition_bare_copy_in_untyped_receiver_lambda_does_not_guess() {
+    let src = format!(
+        "{DATA_CLASS_COPY_DECOYS}fun render(store: Missing) {{\n\
+             store.apply {{ copy(a = 1) }}\n\
+         }}\n"
+    );
+    let lines = copy_definition_lines(&src, 7, "{ copy").await;
+    assert!(
+        lines.is_empty(),
+        "an untyped implicit receiver must not land on an arbitrary data class, got {lines:?}"
+    );
+}
+
+/// Same-named nested `State` data classes in two packages: the function
+/// value's return type is the imported one, so only its `copy` qualifies.
+#[tokio::test]
+async fn goto_definition_copy_picks_imported_state_over_same_named_state_elsewhere() {
+    let idx = Indexer::new();
+    let first_uri = Url::parse("file:///t/first/FirstContract.kt").unwrap();
+    let first = "package demo.first\n\
+                 interface Contract {\n\
+                     data class State(val a: Int)\n\
+                 }\n";
+    let second_uri = Url::parse("file:///t/second/SecondContract.kt").unwrap();
+    let second = "package demo.second\n\
+                  interface Contract {\n\
+                      data class State(val a: Int)\n\
+                  }\n";
+    idx.index_content(&first_uri, first);
+    idx.index_content(&second_uri, second);
+    let uri = Url::parse("file:///t/ui/Screen.kt").unwrap();
+    let src = "package demo.ui\n\
+               import demo.second.Contract.State\n\
+               class Screen {\n\
+                   data class Args(val a: Int)\n\
+                   fun render(state: State) = state.copy(a = 1)\n\
+               }\n";
+    idx.index_content(&uri, src);
+    idx.store_live_tree(&uri, src);
+    let line = 4;
+    let col = src.lines().nth(line).unwrap().find("copy(").unwrap();
+    let position = Position::new(line as u32, col as u32);
+    let ctx = CursorContext::build(&idx, &uri, position).unwrap();
+    let response = find_definition(&ctx, &idx, &uri, position).await;
+    let location = match response {
+        Some(GotoDefinitionResponse::Scalar(location)) => location,
+        other => panic!("expected exactly one location, got {other:?}"),
+    };
+    assert_eq!(location.uri, second_uri);
+    assert_eq!(location.range.start.line, 2);
+}
+
+/// A nested data class's synthetic `copy` shares that class's range, which
+/// lies inside the outer class's range; it must not count as a member of the
+/// (non-data) outer class.
+#[tokio::test]
+async fn goto_definition_copy_on_outer_class_does_not_reach_nested_data_class_copy() {
+    let src = format!("{DATA_CLASS_COPY_DECOYS}fun render(screen: Screen) = screen.copy(a = 1)\n");
+    let lines = copy_definition_lines(&src, 6, "screen.copy").await;
+    assert!(
+        lines.is_empty(),
+        "Screen has no copy of its own, got {lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn goto_definition_local_copy_function_shadows_the_implicit_receiver() {
+    let src = format!(
+        "{DATA_CLASS_COPY_DECOYS}fun render(state: TopLevel) {{\n\
+             fun copy(a: Int) = a\n\
+             with(state) {{ copy(1) }}\n\
+         }}\n"
+    );
+    assert_eq!(copy_definition_lines(&src, 8, "{ copy").await, vec![7]);
+}
+
+/// The expected type of an enclosing argument is not the implicit receiver.
+#[tokio::test]
+async fn goto_definition_bare_copy_as_argument_still_uses_the_enclosing_class() {
+    let src = "interface Payload\n\
+               fun consume(payload: Payload) {}\n\
+               data class State(val a: Int) : Payload {\n\
+                   fun send() = consume(copy())\n\
+               }\n";
+    assert_eq!(copy_definition_lines(src, 3, "(copy").await, vec![2]);
+}
+
+#[tokio::test]
+async fn goto_definition_bare_copy_reaches_the_outer_receiver_that_has_it() {
+    let src = format!(
+        "{DATA_CLASS_COPY_DECOYS}class Plain\n\
+         fun render(state: TopLevel, other: Plain) = with(state) {{\n\
+             with(other) {{ copy(a = 1) }}\n\
+         }}\n"
+    );
+    assert_eq!(copy_definition_lines(&src, 8, "{ copy").await, vec![5]);
+}
+
+#[tokio::test]
+async fn goto_definition_unqualified_copy_reference_lands_on_enclosing_class() {
+    let src = "data class Args(val a: Int)\n\
+               data class State(val a: Int) {\n\
+                   fun copier() = ::copy\n\
+               }\n";
+    assert_eq!(copy_definition_lines(src, 2, "::copy").await, vec![1]);
+}
+
+#[tokio::test]
+async fn goto_definition_copy_parameter_shadows_the_implicit_receiver() {
+    let src = "data class State(val a: Int) {\n\
+                   fun next(\n\
+                       copy: (Int) -> Int,\n\
+                   ) = copy(1)\n\
+               }\n";
+    assert_eq!(copy_definition_lines(src, 3, "= copy").await, vec![2]);
+}
+
+/// A member extension has both its extension receiver and the class around it.
+#[tokio::test]
+async fn goto_definition_bare_copy_in_member_extension_reaches_the_enclosing_class() {
+    let src = "class Plain\n\
+               data class State(val a: Int) {\n\
+                   fun Plain.bump() = copy(a = 1)\n\
+               }\n";
+    assert_eq!(copy_definition_lines(src, 2, "= copy").await, vec![1]);
+}
+
+#[tokio::test]
+async fn goto_definition_bare_copy_in_a_one_line_data_class_finds_the_class() {
+    let src = "data class Args(val a: Int)\n\
+               data class State(val a: Int) { fun next() = copy() }\n";
+    assert_eq!(copy_definition_lines(src, 1, "= copy").await, vec![1]);
+}
+
+/// A data class itself named `copy` shares its location with the synthetic
+/// member; the class must stay reachable by name.
+#[tokio::test]
+async fn goto_definition_reaches_a_data_class_named_copy() {
+    let src = "data class copy(val value: Int)\n\
+               fun make(): copy = TODO()\n";
+    let mut lines = copy_definition_lines(src, 1, ": copy").await;
+    lines.dedup();
+    assert_eq!(lines, vec![0]);
+}

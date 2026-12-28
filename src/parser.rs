@@ -444,6 +444,31 @@ fn push_def_symbols(
 
 // ─── Data class compiler-generated method synthesis ─────────────────────────
 
+/// Name of the `copy()` member the compiler generates for every `data class`.
+pub(crate) const DATA_CLASS_COPY: &str = "copy";
+
+/// Whether `symbol` is the `copy()` [`synthesize_data_class_copy`] generated
+/// for a data class declared in the same file (`file_symbols`). The synthetic
+/// entry reuses its class's own range, so a bare-name lookup that lands on it
+/// lands on whichever data class happens to match — it is only ever reachable
+/// through a receiver typed as that class.
+pub(crate) fn is_synthesized_data_class_copy(
+    symbol: &SymbolEntry,
+    file_symbols: &[SymbolEntry],
+) -> bool {
+    if symbol.name != DATA_CLASS_COPY {
+        return false;
+    }
+    let Some(class_name) = symbol.container.as_deref() else {
+        return false;
+    };
+    file_symbols.iter().any(|candidate| {
+        candidate.kind == SymbolKind::STRUCT
+            && candidate.name == class_name
+            && candidate.selection_range == symbol.selection_range
+    })
+}
+
 /// Synthesize the compiler-generated `copy()` function for every `data class`.
 ///
 /// `copy()` has the same parameter list as the primary constructor, but every
@@ -465,7 +490,7 @@ fn synthesize_data_class_copy(root: Node, bytes: &[u8], symbols: &mut Vec<Symbol
         let copy_params = copy_params_from_cst(root, bytes, &cls);
         let detail = format!("fun copy({}): {}", copy_params, cls.name);
         symbols.push(SymbolEntry {
-            name: "copy".to_owned(),
+            name: DATA_CLASS_COPY.to_owned(),
             kind: SymbolKind::FUNCTION,
             visibility: cls.visibility,
             range: cls.range,
