@@ -608,3 +608,10 @@ async fn goto_definition_bare_copy_in_member_extension_reaches_the_enclosing_cla
                }\n";
     assert_eq!(copy_definition_lines(src, 2, "= copy").await, vec![1]);
 }
+
+#[tokio::test]
+async fn goto_definition_bare_copy_in_a_one_line_data_class_finds_the_class() {
+    let src = "data class Args(val a: Int)\n\
+               data class State(val a: Int) { fun next() = copy() }\n";
+    assert_eq!(copy_definition_lines(src, 1, "= copy").await, vec![1]);
+}

@@ -376,10 +376,17 @@ fn implicit_receivers(
     let outer = match indexer.extension_this_at(uri, position) {
         ExtensionThis::Receiver(receiver) => Some(receiver),
         ExtensionThis::TypeParameter => None,
-        ExtensionThis::NotInExtension => indexer.enclosing_class_at(uri, position.line),
+        ExtensionThis::NotInExtension => enclosing_class_name(node, &doc.bytes),
     };
     receivers.extend(outer.map(|receiver| lower(&receiver)));
     receivers
+}
+
+/// The name of the innermost class or object around `node`.
+fn enclosing_class_name(node: Node<'_>, bytes: &[u8]) -> Option<String> {
+    std::iter::successors(node.parent(), |ancestor| ancestor.parent())
+        .find(|ancestor| matches!(ancestor.kind(), KIND_CLASS_DECL | KIND_OBJECT_DECL))
+        .and_then(|class| class.extract_type_name(bytes))
 }
 
 /// Whether a function named `name` declared in an enclosing block is visible at
