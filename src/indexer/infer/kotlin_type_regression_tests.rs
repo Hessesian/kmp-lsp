@@ -1305,3 +1305,110 @@ fn invoking_a_function_typed_parameter_yields_its_return_type() {
     assert_eq!(fixture.local_class("made", 1), class("kotlin", "Pair"));
     assert_eq!(fixture.expression_class("it", 1), class("app", "Panel"));
 }
+
+#[test]
+fn a_source_operator_extension_types_the_operator() {
+    let fixture = Fixture::new(
+        "package app\n\
+         class Money\n\
+         operator fun Money.plus(other: Int): Money = this\n\
+         fun show(money: Money) {\n\
+         \x20   val total = money + 1\n\
+         \x20   total\n\
+         }\n",
+    );
+    assert_eq!(fixture.local_class("total", 1), class("app", "Money"));
+}
+
+#[test]
+fn a_same_named_sibling_class_does_not_add_overloads() {
+    let fixture = Fixture::new(
+        "package app\n\
+         class Left\nclass Right\n\
+         object A { class Service { fun get(): Left = Left() } }\n\
+         object B { class Service { fun get(): Right = Right() } }\n\
+         fun show(service: A.Service) {\n\
+         \x20   val got = service.get()\n\
+         \x20   got\n\
+         }\n",
+    );
+    assert_eq!(fixture.local_class("got", 1), class("app", "Left"));
+}
+
+#[test]
+fn equal_return_spellings_from_different_scopes_do_not_agree() {
+    let fixture = Fixture::beside(
+        &[
+            (
+                "/a/A.kt",
+                "package a\nclass Item\nclass MakerA { fun make(): Item = Item() }\n",
+            ),
+            (
+                "/b/B.kt",
+                "package b\nclass Item\nclass MakerB { fun make(): Item = Item() }\n",
+            ),
+        ],
+        "package app\n\
+         import a.MakerA\nimport b.MakerB\n\
+         class Picker(val first: MakerA, val second: MakerB) {\n\
+         \x20   fun pick(value: Int) = first.make()\n\
+         \x20   fun pick(value: String) = second.make()\n\
+         }\n\
+         fun show(picker: Picker) {\n\
+         \x20   val got = picker.pick(\"x\")\n\
+         \x20   got\n\
+         }\n",
+    );
+    assert_eq!(fixture.local_class("got", 1), class("b", "Item"));
+}
+
+#[test]
+fn a_named_argument_still_takes_a_position() {
+    let fixture = Fixture::new(
+        "package app\n\
+         class A\nclass B\n\
+         class Box {\n\
+         \x20   fun pick(prefix: Int, value: String): A = A()\n\
+         \x20   fun pick(prefix: String, value: Int): B = B()\n\
+         }\n\
+         fun show(box: Box) {\n\
+         \x20   val got = box.pick(prefix = 1, \"x\")\n\
+         \x20   got\n\
+         }\n",
+    );
+    assert_eq!(fixture.local_class("got", 1), class("app", "A"));
+}
+
+#[test]
+fn a_default_value_is_not_part_of_the_parameter_type() {
+    let fixture = Fixture::new(
+        "package app\n\
+         class A\nclass B\n\
+         class Box {\n\
+         \x20   fun read(count: Int = 0): A = A()\n\
+         \x20   fun read(query: String = \"\"): B = B()\n\
+         }\n\
+         fun show(box: Box) {\n\
+         \x20   val got = box.read(1)\n\
+         \x20   got\n\
+         }\n",
+    );
+    assert_eq!(fixture.local_class("got", 1), class("app", "A"));
+}
+
+#[test]
+fn a_trailing_lambda_rules_out_a_value_parameter() {
+    let fixture = Fixture::new(
+        "package app\n\
+         class A\nclass B\n\
+         class Box {\n\
+         \x20   fun read(key: String, block: () -> Unit): A = A()\n\
+         \x20   fun read(key: String, flag: Boolean): B = B()\n\
+         }\n\
+         fun show(box: Box) {\n\
+         \x20   val got = box.read(\"x\") {}\n\
+         \x20   got\n\
+         }\n",
+    );
+    assert_eq!(fixture.local_class("got", 1), class("app", "A"));
+}

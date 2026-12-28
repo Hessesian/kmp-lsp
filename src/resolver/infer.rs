@@ -1,10 +1,10 @@
-use tower_lsp::lsp_types::{Location, Position, SymbolKind, Url};
+use tower_lsp::lsp_types::{Location, Position, Range, SymbolKind, Url};
 
 use crate::indexer::infer::args::find_named_param_type_in_sig;
 use crate::indexer::infer::deps::{MemberCall, MemberReturn};
-use crate::indexer::infer::sig::nth_fun_param_type_str;
+use crate::indexer::infer::sig::{nth_fun_param_type_str, split_params_at_depth_zero};
 use crate::indexer::{infer_local_type_at, BindingType, Indexer, InferDeps};
-use crate::kotlin_type::{ResolvedType, TypeHead, TypeScope};
+use crate::kotlin_type::{ResolvedType, TypeEquality, TypeHead, TypeScope};
 use crate::node_ext::NodeExt;
 use crate::types::{FileData, SymbolEntry};
 use crate::StrExt;
@@ -1774,16 +1774,28 @@ fn member_return_in_class(
     let Some(file_data) = indexer.files.get(location.uri.as_str()) else {
         return MemberReturn::NotDeclared;
     };
+    let is_type_base = |symbol: &&SymbolEntry| {
+        symbol.name == type_base
+            && matches!(
+                symbol.kind,
+                SymbolKind::CLASS | SymbolKind::INTERFACE | SymbolKind::OBJECT
+            )
+    };
+    let class = file_data
+        .symbols
+        .iter()
+        .filter(is_type_base)
+        .find(|symbol| symbol.selection_range == location.range || symbol.range == location.range);
     let overloads: Vec<&SymbolEntry> = file_data
         .symbols
         .iter()
         .filter(|symbol| is_member_function(symbol, method_name, type_base))
+        .filter(|symbol| class.is_none_or(|class| encloses(&class.range, &symbol.range)))
         .collect();
     let callable = MemberOverloads {
         indexer,
-        file_data: &file_data,
         uri: &location.uri,
-        type_base,
+        class,
     };
     let shaped = callable.fitting_shape(overloads, call);
     let returns: Vec<(&SymbolEntry, DeclaredReturn)> = shaped
@@ -1798,7 +1810,7 @@ fn member_return_in_class(
     }
     // Arguments are typed only when the returns still disagree: typing one
     // can infer other members' bodies, so an agreeing set must never pay it.
-    if let Some(agreed) = agreed_return(returns.iter()) {
+    if let Some(agreed) = callable.agreed_return(returns.iter()) {
         return MemberReturn::Declared(agreed);
     }
     let Some(call) = call else {
@@ -1807,28 +1819,51 @@ fn member_return_in_class(
     let typed = returns
         .iter()
         .filter(|(symbol, _)| callable.arguments_fit(symbol, call));
-    agreed_return(typed).map_or(MemberReturn::Ambiguous, MemberReturn::Declared)
-}
-
-/// The return every overload declares; `None` when they differ or there are none.
-fn agreed_return<'item>(
-    mut returns: impl Iterator<Item = &'item (&'item SymbolEntry, DeclaredReturn)>,
-) -> Option<DeclaredReturn> {
-    let (_, first) = returns.next()?;
-    returns
-        .all(|(_, other)| other.type_name == first.type_name)
-        .then(|| first.clone())
+    callable
+        .agreed_return(typed)
+        .map_or(MemberReturn::Ambiguous, MemberReturn::Declared)
 }
 
 /// The overloads of one class's member, and what reads their parameters.
 struct MemberOverloads<'a> {
     indexer: &'a Indexer,
-    file_data: &'a FileData,
     uri: &'a Url,
-    type_base: &'a str,
+    class: Option<&'a SymbolEntry>,
 }
 
 impl MemberOverloads<'_> {
+    /// The return every overload declares; `None` when they differ or there
+    /// are none. One spelling in two files may name two classes.
+    fn agreed_return<'item>(
+        &self,
+        mut returns: impl Iterator<Item = &'item (&'item SymbolEntry, DeclaredReturn)>,
+    ) -> Option<DeclaredReturn> {
+        let (first_overload, first) = returns.next()?;
+        returns
+            .all(|(overload, other)| {
+                let same_text =
+                    other.type_name == first.type_name && other.nullability == first.nullability;
+                let same_file = other.declared_in == first.declared_in;
+                same_text
+                    && (same_file
+                        || self
+                            .return_type_of(first_overload, first)
+                            .same_type(&self.return_type_of(overload, other))
+                            == TypeEquality::Same)
+            })
+            .then(|| first.clone())
+    }
+
+    /// `declared`'s type, read where it was written.
+    fn return_type_of(&self, overload: &SymbolEntry, declared: &DeclaredReturn) -> ResolvedType {
+        let file = declared.declared_in.as_ref().unwrap_or(self.uri);
+        self.type_in(
+            &declared.type_name,
+            file,
+            &self.type_parameters_of(overload),
+        )
+    }
+
     /// The overloads `call`'s argument count and labels suit: all of them
     /// without a call, or when none suits, so an unreadable signature never
     /// hides a member. Reads no argument's type.
@@ -1843,7 +1878,10 @@ impl MemberOverloads<'_> {
         let fitting: Vec<&SymbolEntry> = overloads
             .iter()
             .copied()
-            .filter(|overload| fits_shape(overload, call))
+            .filter(|overload| {
+                fits_shape(overload, call)
+                    && (!call.shape.trailing_lambda || self.takes_lambda_last(overload))
+            })
             .collect();
         if fitting.is_empty() {
             overloads
@@ -1852,17 +1890,36 @@ impl MemberOverloads<'_> {
         }
     }
 
+    /// Whether the last parameter could receive a trailing lambda: anything
+    /// but a final built-in value such as `Boolean`.
+    fn takes_lambda_last(&self, overload: &SymbolEntry) -> bool {
+        let last = split_params_at_depth_zero(&overload.params)
+            .into_iter()
+            .rfind(|part| !part.trim().is_empty());
+        let Some((_, declared)) = last.and_then(|parameter| parameter.split_once(':')) else {
+            return true;
+        };
+        let parameter = self.type_in(
+            without_default(declared).trim(),
+            self.uri,
+            &self.type_parameters_of(overload),
+        );
+        let TypeHead::Class { identity, .. } = parameter.head() else {
+            return true;
+        };
+        identity
+            .kotlin_name()
+            .and_then(crate::kotlin_type::final_builtin_supertypes)
+            .is_none()
+    }
+
     /// Whether each argument's class suits its parameter in `overload`.
     fn arguments_fit(&self, overload: &SymbolEntry, call: &MemberCall) -> bool {
         let type_parameters = self.type_parameters_of(overload);
-        let mut position = 0;
-        for argument in &call.arguments {
+        for (position, argument) in call.arguments.iter().enumerate() {
             let parameter_text = match &argument.label {
                 Some(label) => find_named_param_type_in_sig(&overload.params, label),
-                None => {
-                    position += 1;
-                    nth_fun_param_type_str(&overload.params, position - 1)
-                }
+                None => nth_fun_param_type_str(&overload.params, position),
             };
             let Some(parameter_text) = parameter_text else {
                 continue;
@@ -1870,7 +1927,8 @@ impl MemberOverloads<'_> {
             let Some(argument_type) = argument.value_type() else {
                 continue;
             };
-            let parameter = self.parameter_type(&parameter_text, &type_parameters);
+            let parameter =
+                self.type_in(without_default(&parameter_text), self.uri, &type_parameters);
             if !argument_fits(self.indexer, &parameter, argument_type) {
                 return false;
             }
@@ -1880,14 +1938,10 @@ impl MemberOverloads<'_> {
 
     /// The overload's own type parameters and its class's.
     fn type_parameters_of(&self, overload: &SymbolEntry) -> Vec<String> {
-        let class = self.file_data.symbols.iter().find(|symbol| {
-            symbol.name == self.type_base
-                && matches!(
-                    symbol.kind,
-                    SymbolKind::CLASS | SymbolKind::INTERFACE | SymbolKind::OBJECT
-                )
-        });
-        let class_parameters = class.map(|class| class.type_params()).unwrap_or_default();
+        let class_parameters = self
+            .class
+            .map(|class| class.type_params())
+            .unwrap_or_default();
         overload
             .type_params()
             .iter()
@@ -1896,16 +1950,24 @@ impl MemberOverloads<'_> {
             .collect()
     }
 
-    /// A parameter's type, read where the overload was written (I4).
-    fn parameter_type(&self, text: &str, type_parameters: &[String]) -> ResolvedType {
+    /// A declared type, read in the file that wrote it (I4).
+    fn type_in(&self, text: &str, file: &Url, type_parameters: &[String]) -> ResolvedType {
         let scope = TypeScope {
-            file: self.uri,
+            file,
             type_parameters,
         };
         ResolvedType::from_declaration_text(text, &scope).identified(&|written, scope| {
             crate::resolver::class_identity::class_identity(self.indexer, written, scope)
         })
     }
+}
+
+fn encloses(outer: &Range, inner: &Range) -> bool {
+    let outer_starts_first =
+        (outer.start.line, outer.start.character) <= (inner.start.line, inner.start.character);
+    let outer_ends_last =
+        (outer.end.line, outer.end.character) >= (inner.end.line, inner.end.character);
+    outer_starts_first && outer_ends_last
 }
 
 /// Whether `call`'s argument count and labels suit `overload`.
@@ -1917,6 +1979,20 @@ fn fits_shape(overload: &SymbolEntry, call: &MemberCall) -> bool {
             .is_none_or(|label| find_named_param_type_in_sig(&overload.params, label).is_some())
     });
     call.shape.accepts_symbol(overload) && labels_exist
+}
+
+/// A parameter's type text without its default value.
+fn without_default(parameter: &str) -> &str {
+    let mut depth = 0usize;
+    for (index, character) in parameter.char_indices() {
+        match character {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            '=' if depth == 0 => return parameter[..index].trim_end(),
+            _ => {}
+        }
+    }
+    parameter
 }
 
 /// Whether a value of `argument`'s class can be passed as `parameter`. A
@@ -2316,7 +2392,10 @@ fn find_extension_fn_return_type_scoped(
         // comment in `parser.rs`) — a plain `FUNCTION`-only filter silently
         // skips every Compose-style `interface ColumnScope { fun
         // Modifier.weight(...) }` return-type lookup.
-        if !matches!(entry.kind, SymbolKind::FUNCTION | SymbolKind::METHOD) {
+        if !matches!(
+            entry.kind,
+            SymbolKind::FUNCTION | SymbolKind::METHOD | SymbolKind::OPERATOR
+        ) {
             continue;
         }
         if !extension_entry_is_in_scope(entry, from_uri, caller_file_data_ref) {
