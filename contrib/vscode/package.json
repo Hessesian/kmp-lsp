@@ -9,7 +9,9 @@
   "activationEvents": ["onLanguage:kotlin", "onLanguage:java", "onLanguage:swift"],
   "main": "./dist/extension.js",
   "scripts": {
-    "vscode:prepublish": "npx esbuild ./extension.js --bundle --outfile=dist/extension.js --external:vscode --platform=node --format=cjs"
+    "build": "esbuild ./extension.js --bundle --outfile=dist/extension.js --external:vscode --platform=node --format=cjs",
+    "watch": "npm run build -- --watch",
+    "vscode:prepublish": "npm run build"
   },
   "contributes": {
     "languages": [
